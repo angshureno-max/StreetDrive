@@ -250,7 +250,7 @@ function extendFree() {
     const known = ai.track.filter(x => x.lat !== undefined && !x.bad);
     const last = known[known.length - 1] || ai.track[ai.track.length - 1];
     if (!last || last.lat === undefined) return false;
-    const res = await spatialPath(last, aiHead, 260, new Set(ai.track.map(x => x.id)));
+    const res = await spatialPath(last, aiHead, 400, new Set(ai.track.map(x => x.id)));
     if (!res.list.length) return false;
     aiHead = res.head; ai.append(res.list); return true;
   })().finally(() => { extending = null; });

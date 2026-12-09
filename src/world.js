@@ -86,7 +86,7 @@ export class World3D {
     else if (m.type === 'failed') { this.backend = 'off'; this.aiOn = false; st('3D world · AI unavailable (flat model)', false); for (const r of this.depthWait.values()) r(null); this.depthWait.clear(); }
     else if (m.type === 'depth') {
       const r = this.depthWait.get(m.id); this.depthWait.delete(m.id);
-      if (m.ok) { this.lastMs = m.ms; this._status(); }
+      if (m.ok) { this.lastMs = m.ms; this.msEma = this.msEma ? this.msEma * 0.8 + m.ms * 0.2 : m.ms; this._status(); }
       r && r(m.ok ? m : null);
     }
   }
@@ -135,9 +135,9 @@ export class World3D {
     return [(f.lng - o.lng) * 111320 * o.k, (f.lat - o.lat) * 110574, this._camH(f)];
   }
   _camH(f) { return f.camType === 'spherical' ? 2.2 : 1.8; }      // typical mount heights (m)
-  _spacing() {
-    const mps = this.speed / 3.6, aiS = this.aiOn ? Math.max(0.15, (this.lastMs || 400) / 1000) : 0.15;
-    return Math.max(4, Math.min(35, mps * aiS * 1.5));
+  _spacing() {   // stable spacing: from speed, widened only if the AI can't keep up; 2 m steps so the plan doesn't thrash
+    const mps = this.speed / 3.6, aiNeed = this.aiOn ? mps * ((this.msEma || 400) / 1000) * 1.25 : 0;
+    return Math.min(30, Math.ceil(Math.max(4, mps * 0.45, aiNeed) / 2) * 2);
   }
   _plan() {   // photos to show next, spaced by distance, out to cacheM metres ahead
     const out = []; let j = this.cur, run = 0; const sp = this._spacing();
@@ -168,15 +168,17 @@ export class World3D {
       for (const i of want3d) if (!this.frames.has(i) && !this.inflight.has(i) && this.data.has(i)) this._build(i);
       const behind = [...this.frames.keys()].filter(i => i < this.cur).sort((a, b) => b - a).slice(0, 2);
       for (const [i, fr] of this.frames) if (!want3d.includes(i) && !behind.includes(i)) { this._dispose(fr); this.frames.delete(i); }
-      for (const i of [...this.data.keys()]) if (i < this.cur - 3 || (i > this.cur && !inPlan.has(i))) this.data.delete(i);
+      const lastPlan = plan.length ? plan[plan.length - 1] : this.cur;
+      for (const i of [...this.data.keys()]) if (i < this.cur - 3 || i > lastPlan + 8) this.data.delete(i);   // keep everything inside the window
       // how far ahead is ready
       let m = 0, j = this.cur;
       for (const i of plan) { if (!this.data.has(i)) break; m += hav(this.track[j], this.track[i]); j = i; }
       this.cachedM = m; if (this.backend !== 'loading') this._status();
       // running out of road within the cache radius → ask for the next recorded stretch early
-      let planM = 0; j = this.cur; for (const i of plan) { planM += hav(this.track[j], this.track[i]); j = i; }
-      const last = plan.length ? plan[plan.length - 1] : this.cur;
-      if (planM < this.cacheM && last >= this.track.length - 3 && !this._askedMore && this.onNeedMore) {
+      // remaining road in the track; ask for more while there is still cacheM + 200 m left
+      let restM = 0, pj = this.track[this.cur];
+      for (let k = this.cur + 1; k < this.track.length; k++) { const q = this.track[k]; if (q.bad) continue; if (q.lat === undefined) { restM = 1e9; break; } restM += hav(pj, q); pj = q; }
+      if (restM < this.cacheM + 200 && !this._askedMore && this.onNeedMore) {
         this._askedMore = true;
         Promise.resolve(this.onNeedMore()).catch(() => {}).finally(() => setTimeout(() => { this._askedMore = false; }, 6000));
       }
