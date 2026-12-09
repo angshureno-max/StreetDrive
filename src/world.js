@@ -4,8 +4,8 @@
 // buildings, cars and poles stay put between photos instead of morphing.
 import * as THREE from 'three';
 import { hav, toFrame } from './geo.js';
-import { TRAVEL } from './travel.js';
-import { makeProject, viewsFor, viewToCam, camToView, renderView, median3, sampleDisp } from './views.js';
+import { TRAVEL, bodyMotion } from './travel.js';
+import { makeProject, viewsFor, viewToCam, camToView, renderView, median3, sampleDisp, backgroundLayer } from './views.js';
 import { offline } from './store.js';
 
 const D2R = Math.PI / 180, MAX_RANGE = 150;
@@ -76,6 +76,16 @@ export class World3D {
     this.worker.onmessage = e => this._onWorker(e.data);
     this.worker.postMessage({ type: 'init' });
     this.onStatus && this.onStatus('AI: downloading depth model…', false);
+    // gap filling (MI-GAN inpainting), on by default where it is fast enough
+    this.fillOn = true; this.fillBackend = 'loading'; this.fillWait = new Map(); this.fillId = 0;
+    this.fillWorker = new Worker(new URL('./inpaint.worker.js', import.meta.url), { type: 'module' });
+    this.fillWorker.onmessage = e => {
+      const m = e.data;
+      if (m.type === 'ready') { this.fillBackend = m.backend; if (m.backend !== 'webgpu' && this.mobile) this.fillOn = false; }   // CPU-only phones: too slow
+      else if (m.type === 'failed') { this.fillBackend = 'off'; this.fillOn = false; }
+      else if (m.type === 'inpaint') { const r = this.fillWait.get(m.id); this.fillWait.delete(m.id); if (m.ok) this.fillMs = m.ms; r && r(m.ok ? m : null); }
+    };
+    this.fillWorker.postMessage({ type: 'init' });
     this._bindLook();
     this._ro = new ResizeObserver(() => this._resize()); this._ro.observe(canvas); this._resize();
   }
@@ -92,7 +102,17 @@ export class World3D {
       r && r(m.ok ? m : null);
     }
   }
-  _status() { this.onStatus && this.onStatus(`3D world · ${this.backend.replace('/', ' · ')} · ${Math.round(this.photoMs || this.lastMs)} ms/photo · cache ${Math.min(this.cacheM, Math.round(this.cachedM))}/${this.cacheM} m`, true); }
+  _status() { this.onStatus && this.onStatus(`3D world · ${this.backend.replace('/', ' · ')} · ${Math.round(this.photoMs || this.lastMs)} ms/photo${this.fillOn && this.fillBackend !== 'loading' && this.fillBackend !== 'off' ? ' · gap fill' : ''} · cache ${Math.min(this.cacheM, Math.round(this.cachedM))}/${this.cacheM} m`, true); }
+  _inpaint(rgba, mask, w, h) {
+    if (!this.fillOn || this.fillBackend === 'off') return Promise.resolve(null);
+    const id = ++this.fillId;
+    return new Promise(res => {
+      this.fillWait.set(id, res);
+      setTimeout(() => { if (this.fillWait.has(id)) { this.fillWait.delete(id); res(null); } }, 10000);
+      this.fillWorker.postMessage({ type: 'inpaint', id, w, h, rgba: rgba.buffer, mask: mask.buffer }, [rgba.buffer, mask.buffer]);
+    });
+  }
+  setFill(on) { this.fillOn = on && this.fillBackend !== 'off'; }
   _depth(img) {
     if (!this.aiOn) return Promise.resolve(null);
     const id = ++this.reqId;
@@ -218,8 +238,23 @@ export class World3D {
         const sg = sc.getContext('2d', { willReadFrequently: true }); sg.drawImage(bmp, 0, 0, sw, sh);
         const src = sg.getImageData(0, 0, sw, sh), project = makeProject(f, aspect), t0 = performance.now();
         for (const v of viewsFor(f, aspect, this.mobile ? 320 : 384)) {
-          const r = await this._depth(renderView(src, v, project, pano));
-          if (r) views.push({ ...v, disp: median3(r.bits === 16 ? new Uint16Array(r.buf) : new Uint8Array(r.buf), r.w, r.h), dw: r.w, dh: r.h });
+          const img = renderView(src, v, project, pano), rgba = this.fillOn ? new Uint8ClampedArray(img.data) : null;
+          const r = await this._depth(img);
+          if (!r) continue;
+          const vd = { ...v, disp: median3(r.bits === 16 ? new Uint16Array(r.buf) : new Uint8Array(r.buf), r.w, r.h), dw: r.w, dh: r.h };
+          // gap filling: paint the background hidden behind nearby objects (people, poles, building edges)
+          if (rgba && r.w === v.W && r.h === v.H) {
+            const bl = backgroundLayer(vd.disp, r.w, r.h);
+            if (bl.count > r.w * r.h * 0.002) {
+              const out = await this._inpaint(rgba, bl.mask, r.w, r.h);
+              if (out) {
+                const cc = document.createElement('canvas'); cc.width = r.w; cc.height = r.h;
+                cc.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(out.buf), r.w, r.h), 0, 0);
+                vd.bg = await new Promise(res => cc.toBlob(res, 'image/jpeg', 0.85));
+              }
+            }
+          }
+          views.push(vd);
         }
         // time per PHOTO (all its views) drives the spacing, not time per view
         const per = (performance.now() - t0) / Math.max(1, this.dataInflight.size);
@@ -355,12 +390,46 @@ export class World3D {
       const mat = new THREE.MeshBasicMaterial({ map: tex, side: THREE.DoubleSide, polygonOffset: true, fog: true });
       const mesh = new THREE.Mesh(geo, mat); mesh.frustumCulled = false;
       this.scene.add(mesh);
+      // background layers (inpainted) — sit behind the main photo and show through where objects hide things
+      const bgMeshes = [];
+      for (let k = 0; k < views.length; k++) {
+        const v = views[k]; if (!v.bg) continue;
+        try {
+          const bl = backgroundLayer(v.disp, v.dw, v.dh), bgd = { disp: bl.bg, dw: v.dw, dh: v.dh };
+          const ib = await createImageBitmap(v.bg), cv = document.createElement('canvas'); cv.width = ib.width; cv.height = ib.height;
+          cv.getContext('2d').drawImage(ib, 0, 0); ib.close && ib.close();
+          const gx = this.mobile ? 64 : 96, gy = Math.max(8, Math.round(gx * v.dh / v.dw)), tx = vt[k][0], ty = vt[k][1];
+          const P2 = new Float32Array((gx + 1) * (gy + 1) * 3), U2 = new Float32Array((gx + 1) * (gy + 1) * 2), fill = new Uint8Array((gx + 1) * (gy + 1));
+          let q = 0;
+          for (let yy = 0; yy <= gy; yy++) for (let xx = 0; xx <= gx; xx++, q++) {
+            const px = xx / gx, py = yy / gy, xv = (px - 0.5) * 2 * tx, yv = (py - 0.5) * 2 * ty, n = Math.hypot(xv, yv, 1);
+            const rc = viewToCam(v, xv / n, yv / n, 1 / n), rw = camToWorld(R, rc);
+            const invZ = Math.max(1 / MAX_RANGE, fits[k].a * sampleDisp(bgd, px, py) + fits[k].b), range = Math.min(MAX_RANGE, n / invZ);
+            P2[q * 3] = C[0] + rw[0] * range; P2[q * 3 + 1] = C[1] + rw[1] * range; P2[q * 3 + 2] = C[2] + rw[2] * range;
+            U2[q * 2] = px; U2[q * 2 + 1] = 1 - py;
+            const mx = Math.min(v.dw - 1, Math.round(px * (v.dw - 1))), my = Math.min(v.dh - 1, Math.round(py * (v.dh - 1)));
+            fill[q] = bl.mask[my * v.dw + mx] === 0 ? 1 : 0;
+          }
+          const I2 = [];
+          for (let yy = 0; yy < gy; yy++) for (let xx = 0; xx < gx; xx++) {
+            const a0 = yy * (gx + 1) + xx, a1 = a0 + 1, a2 = a0 + gx + 1, a3 = a2 + 1;
+            if (fill[a0] || fill[a1] || fill[a2] || fill[a3]) { I2.push(a0, a2, a1, a1, a2, a3); }
+          }
+          if (!I2.length) continue;
+          const g2 = new THREE.BufferGeometry(); g2.setAttribute('position', new THREE.BufferAttribute(P2, 3)); g2.setAttribute('uv', new THREE.BufferAttribute(U2, 2));
+          g2.setIndex(new THREE.Uint32BufferAttribute(I2, 1));
+          const t2 = new THREE.CanvasTexture(cv); t2.colorSpace = THREE.SRGBColorSpace; t2.minFilter = THREE.LinearFilter; t2.generateMipmaps = false;
+          const m2 = new THREE.MeshBasicMaterial({ map: t2, side: THREE.DoubleSide, fog: true, stencilWrite: true });
+          const bm = new THREE.Mesh(g2, m2); bm.frustumCulled = false; bm.visible = false; this.scene.add(bm); bgMeshes.push(bm);
+        } catch (e) {}
+      }
       const fwd = camToWorld(R, [0, 0, 1]);
-      this.frames.set(i, { i, f, mesh, mat, tex, C, pano, geoCut: geo, geoFull, head: (Math.atan2(fwd[0], fwd[1]) / D2R + 360) % 360, depth: views.length > 0 });
+      this.frames.set(i, { i, f, mesh, mat, tex, C, pano, geoCut: geo, geoFull, bgMeshes, head: (Math.atan2(fwd[0], fwd[1]) / D2R + 360) % 360, depth: views.length > 0 });
     } catch (e) { this.track[i].bad = true; if (this.next === i) this.next = -1; }
     finally { this.inflight.delete(i); }
   }
-  _dispose(fr) { this.scene.remove(fr.mesh); fr.geoCut.dispose(); fr.geoFull.dispose(); fr.mat.dispose(); fr.tex.dispose(); }
+  _dispose(fr) { this.scene.remove(fr.mesh); fr.geoCut.dispose(); fr.geoFull.dispose(); fr.mat.dispose(); fr.tex.dispose();
+    for (const b of fr.bgMeshes || []) { this.scene.remove(b); b.geometry.dispose(); b.material.map.dispose(); b.material.dispose(); } }
   _clearFrames() { for (const f of this.frames.values()) this._dispose(f); this.frames.clear(); }
 
   /* ---------- control ---------- */
@@ -414,16 +483,18 @@ export class World3D {
       // body motion per travel mode
       const c = this.travel.cam, moving = this.playing && !waiting ? 1 : 0;
       const turn = this._prevView == null ? 0 : sd(this.hView, this._prevView) / Math.max(dt, 1e-3); this._prevView = this.hView;
-      this.phase += dt * c.bobHz * 2 * Math.PI * moving;
+      this.body = this.body || {};
+      const bm = bodyMotion(this.body, this.travel, dt, moving, this.speed);
       this.leanNow += (Math.max(-9, Math.min(9, turn * c.lean)) * moving - this.leanNow) * Math.min(1, dt * 2.5);
-      const bob = c.bob * 3 * Math.abs(Math.sin(this.phase)) * moving + (Math.random() - 0.5) * c.shake * 3 * moving;
+      const bob = bm.y;
 
       const h = (this.hView + this.yaw) * D2R, pt = this.pitch * D2R;
       const dir = new THREE.Vector3(Math.sin(h) * Math.cos(pt), Math.cos(h) * Math.cos(pt), Math.sin(pt));
-      const roll = (c.roll * Math.sin(this.phase) * moving - this.leanNow) * D2R;
+      const roll = (bm.roll - this.leanNow) * D2R;
       this.cam.up.set(Math.cos(h) * Math.sin(roll), -Math.sin(h) * Math.sin(roll), Math.cos(roll));
-      this.cam.position.set(P[0], P[1], P[2] + bob);
-      this.cam.lookAt(P[0] + dir.x, P[1] + dir.y, P[2] + bob + dir.z);
+      const sx = Math.cos(h) * bm.x, sy = -Math.sin(h) * bm.x;          // sideways sway along the camera's right
+      this.cam.position.set(P[0] + sx, P[1] + sy, P[2] + bob);
+      this.cam.lookAt(P[0] + sx + dir.x * 50, P[1] + sy + dir.y * 50, P[2] + bob + dir.z * 50);   // gaze fixed far ahead = stabilised view
 
       // which photo textures win where they overlap: nearest photo the camera is heading towards
       const ranked = [...this.frames.values()].map(fr => {
@@ -441,8 +512,15 @@ export class World3D {
         if (k === 0) { m.stencilFunc = THREE.AlwaysStencilFunc; m.stencilRef = 1; m.stencilZPass = THREE.ReplaceStencilOp; }
         else { m.stencilFunc = THREE.EqualStencilFunc; m.stencilRef = 0; m.stencilZPass = THREE.KeepStencilOp; }
         r.fr.mesh.renderOrder = k;
-        r.fr.mesh.geometry = k === 0 ? r.fr.geoFull : r.fr.geoCut;   // main photo: whole surface, no holes at outlines
+        const hasBg = r.fr.bgMeshes && r.fr.bgMeshes.length > 0;
+        // main photo: with a painted background layer, trim its stretched edges and let the background show;
+        // without one, keep the whole surface (no holes)
+        r.fr.mesh.geometry = k === 0 ? (hasBg ? r.fr.geoCut : r.fr.geoFull) : r.fr.geoCut;
         r.fr.mesh.visible = k < maxShow && r.score < 60;
+        for (const b of r.fr.bgMeshes || []) {
+          b.visible = k === 0; b.renderOrder = 0.5;
+          const bm = b.material; bm.stencilFunc = THREE.EqualStencilFunc; bm.stencilRef = 0; bm.stencilZPass = THREE.IncrementStencilOp; bm.stencilFail = bm.stencilZFail = THREE.KeepStencilOp;
+        }
       });
       this.renderer.render(this.scene, this.cam);
     } else { this.renderer.render(this.scene, this.cam); }
@@ -452,9 +530,9 @@ export class World3D {
   debug() {
     return { cur: this.cur, next: this.next, t: +this.t.toFixed(2), track: this.track.length, plan: this._plan().length, spacing: this._spacing(),
       data: this.data.size, dataInflight: [...this.dataInflight], meshes: this.frames.size, building: [...this.inflight], depthQueue: this.depthWait.size,
-      cachedM: Math.round(this.cachedM), photoMs: Math.round(this.photoMs || 0), lastFits: this.lastFits, fromDisk: this.fromDisk || 0, msEma: Math.round(this.msEma || 0), timeouts: this.timeouts || 0, askedMore: this._askedMore, pumping: !!this._pumping };
+      cachedM: Math.round(this.cachedM), fill: this.fillOn ? this.fillBackend : 'off', fillMs: Math.round(this.fillMs || 0), bgLayers: [...this.frames.values()].reduce((n, f) => n + (f.bgMeshes ? f.bgMeshes.length : 0), 0), photoMs: Math.round(this.photoMs || 0), lastFits: this.lastFits, fromDisk: this.fromDisk || 0, msEma: Math.round(this.msEma || 0), timeouts: this.timeouts || 0, askedMore: this._askedMore, pumping: !!this._pumping };
   }
   pause() { this.running = false; this.playing = false; }
   resume() { if (!this.running) { this.running = true; this._last = performance.now(); requestAnimationFrame(t => this._loop(t)); } }
-  dispose() { this.pause(); this._clearFrames(); this.worker.terminate(); this._ro.disconnect(); this.renderer.dispose(); }
+  dispose() { this.pause(); this._clearFrames(); this.worker.terminate(); this.fillWorker && this.fillWorker.terminate(); this._ro.disconnect(); this.renderer.dispose(); }
 }

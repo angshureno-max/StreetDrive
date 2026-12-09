@@ -102,3 +102,4 @@ body:not(.ai) #r3dBtn{display:none}
 #offPanel .note{font-size:12px;color:var(--dim);line-height:1.4}
 #offClear.arm{background:#b3261e;border-color:#b3261e;color:#fff}
 #offBtn.on{background:#1d3a28;border-color:#2c5c3d;color:#9ff0c0;font-weight:600}
+body:not(.ai) #fillBtn,body.ai:not(.world) #fillBtn{display:none}

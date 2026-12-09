@@ -2,7 +2,7 @@
 // then glides a camera through it and blends into the next photo.
 import * as THREE from 'three';
 import { hav, brg, angDiff, toFrame } from './geo.js';
-import { TRAVEL } from './travel.js';
+import { TRAVEL, bodyMotion } from './travel.js';
 
 const VS = /* glsl */`
 uniform sampler2D depthMap; uniform float hasDepth, isPano, tanH, tanV, hfov, vfov, invNear, invFar;
@@ -273,11 +273,11 @@ export class AIDrive {
       const c = this.travel.cam, moving = this.playing && !waiting ? 1 : 0;
       const turnRate = this._prevView == null ? 0 : sd(this.hView, this._prevView) / Math.max(dt, 1e-3);
       this._prevView = this.hView;
-      this.phase += dt * c.bobHz * 2 * Math.PI * moving * Math.min(1.6, Math.max(0.6, this.speed / (this.travel === TRAVEL.walk ? 5 : 18)));
+      this.body = this.body || {}; const bm = bodyMotion(this.body, this.travel, dt, moving, this.speed);
       const leanTarget = Math.max(-9, Math.min(9, turnRate * c.lean * Math.min(1, this.speed / 15))) * moving;
       this.leanNow += (leanTarget - this.leanNow) * Math.min(1, dt * 2.5);
-      const bobY = c.bob * Math.abs(Math.sin(this.phase)) * moving + (Math.random() - 0.5) * c.shake * moving;
-      const roll = (c.roll * Math.sin(this.phase) * moving - this.leanNow) * Math.PI / 180;
+      const bobY = bm.y * 0.3;                       // glide units are ~3x metres
+      const roll = (bm.roll - this.leanNow) * Math.PI / 180;
       const camYaw = fr => { const lim = fr.isPano ? 35 : 12; return -Math.max(-lim, Math.min(lim, sd(this.hView, fr.head) + this.yaw)) * Math.PI / 180; };
       const travel = Math.min(2.2, Math.max(0.6, (this._dist || 8) * 0.22));
       const e = this.t;

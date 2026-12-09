@@ -31,6 +31,7 @@ let prefPano = store.get('sd_pano') !== '0';
 let planned = null;            // { track, coverage, dist }
 let classicTimer = null;
 let render3d = store.get('sd_render') !== 'glide';
+let fillOn = store.get('sd_fill') !== '0';
 let travel = TRAVEL[store.get('sd_travel')] ? store.get('sd_travel') : 'car';
 const T = () => TRAVEL[travel];
 let prevCap = null;   // last frame seen, for capture-speed estimate
@@ -322,7 +323,7 @@ function ensureAI() {
       auto = false; ui(); setAwake(false); toast('End of available imagery on this road. Tap ⇄ or search somewhere new.', 3500);
     },
   });
-  ai.setSpeed(aiKmh()); ai.setTravel(travel);
+  ai.setSpeed(aiKmh()); ai.setTravel(travel); if (ai.setFill) ai.setFill(fillOn);
   return ai;
 }
 async function setMode(m) {
@@ -489,6 +490,12 @@ $('rev').onclick = flipDir;
 $('spd').oninput = e => setLevel(+e.target.value);
 $('mapBtn').onclick = () => $('map').classList.toggle('hide');
 $('r3dBtn').onclick = () => toggle3d();
+$('fillBtn').onclick = () => {
+  fillOn = !fillOn; store.set('sd_fill', fillOn ? '1' : '0'); $('fillBtn').classList.toggle('on', fillOn);
+  if (ai && ai.setFill) ai.setFill(fillOn);
+  toast(fillOn ? 'Gap filling on: hidden background is painted in (applies to newly processed photos)' : 'Gap filling off');
+};
+$('fillBtn').classList.toggle('on', fillOn);
 function toggle3d() {
   render3d = !render3d; store.set('sd_render', render3d ? 'world' : 'glide');
   $('r3dBtn').classList.toggle('on', render3d); $('r3dBtn').textContent = render3d ? '3D' : 'Glide';

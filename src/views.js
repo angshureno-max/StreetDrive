@@ -93,3 +93,24 @@ export function sampleDisp(vd, px, py) {
   const a = disp[y0 * dw + x0], b = disp[y0 * dw + x0 + 1], c = disp[(y0 + 1) * dw + x0], d = disp[(y0 + 1) * dw + x0 + 1];
   return ((a * (1 - ax) + b * ax) * (1 - ay) + (c * (1 - ax) + d * ax) * ay) / (vd.disp.BYTES_PER_ELEMENT === 2 ? 65535 : 255);
 }
+
+// Background layer for gap filling ("3D photo" layering).
+// bg  = local background disparity (min over a window: farther surfaces spread into nearby objects)
+// mask= pixels belonging to objects standing in front of a farther background (to be painted over)
+export function backgroundLayer(disp, w, h, r = 8, thrFrac = 0.06) {
+  const max = disp.BYTES_PER_ELEMENT === 2 ? 65535 : 255, thr = thrFrac * max;
+  const tmp = new disp.constructor(w * h), bg = new disp.constructor(w * h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {          // separable min filter
+    let m = max; for (let k = -r; k <= r; k++) { const xx = Math.min(w - 1, Math.max(0, x + k)); const v = disp[y * w + xx]; if (v < m) m = v; } tmp[y * w + x] = m;
+  }
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    let m = max; for (let k = -r; k <= r; k++) { const yy = Math.min(h - 1, Math.max(0, y + k)); const v = tmp[yy * w + x]; if (v < m) m = v; } bg[y * w + x] = m;
+  }
+  const fg = new Uint8Array(w * h); let n = 0;
+  for (let i = 0; i < w * h; i++) if (disp[i] - bg[i] > thr) { fg[i] = 1; n++; }
+  // grow the mask 2 px so object halos are painted over too; 255 = keep, 0 = fill (MI-GAN convention)
+  const mask = new Uint8Array(w * h).fill(255);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (fg[y * w + x])
+    for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) { const yy = y + dy, xx = x + dx; if (yy >= 0 && yy < h && xx >= 0 && xx < w) mask[yy * w + xx] = 0; }
+  return { bg, mask, count: n };
+}
