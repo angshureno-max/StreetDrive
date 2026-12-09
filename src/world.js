@@ -108,7 +108,7 @@ export class World3D {
     const id = ++this.fillId;
     return new Promise(res => {
       this.fillWait.set(id, res);
-      setTimeout(() => { if (this.fillWait.has(id)) { this.fillWait.delete(id); res(null); } }, 10000);
+      setTimeout(() => { if (this.fillWait.has(id)) { this.fillWait.delete(id); res(null); } }, 20000);
       this.fillWorker.postMessage({ type: 'inpaint', id, w, h, rgba: rgba.buffer, mask: mask.buffer }, [rgba.buffer, mask.buffer]);
     });
   }

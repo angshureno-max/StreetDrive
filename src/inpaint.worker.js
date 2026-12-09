@@ -50,9 +50,14 @@ async function run(rgba, mask, w, h) {
   return out;
 }
 
-self.onmessage = async ({ data }) => {
+// one inference at a time: ONNX Runtime (WebGPU) can't run the same session concurrently
+let queue = Promise.resolve();
+self.onmessage = ({ data }) => {
   if (data.type === 'init') { loading = loading || load(); return; }
-  if (data.type === 'inpaint') {
+  if (data.type === 'inpaint') queue = queue.then(() => handle(data)).catch(() => {});
+};
+async function handle(data) {
+  {
     if (loading) await loading;
     if (!sess) { postMessage({ type: 'inpaint', id: data.id, ok: false }); return; }
     const t0 = performance.now();
@@ -63,4 +68,4 @@ self.onmessage = async ({ data }) => {
       postMessage({ type: 'inpaint', id: data.id, ok: true, w: data.w, h: data.h, buf: out.buffer, ms: performance.now() - t0 }, [out.buffer]);
     } catch (e) { postMessage({ type: 'inpaint', id: data.id, ok: false, error: String(e.message || e) }); }
   }
-};
+}

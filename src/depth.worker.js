@@ -29,9 +29,14 @@ async function load() {
   postMessage({ type: 'failed', error: String(lastErr && lastErr.message || lastErr) });
 }
 
-self.onmessage = async ({ data }) => {
+// one inference at a time (WebGPU sessions don't like concurrent runs)
+let queue = Promise.resolve();
+self.onmessage = ({ data }) => {
   if (data.type === 'init') { loading = loading || load(); return; }
-  if (data.type === 'depth') {
+  if (data.type === 'depth') queue = queue.then(() => handle(data)).catch(() => {});
+};
+async function handle(data) {
+  {
     if (loading) await loading;
     if (!est) { postMessage({ type: 'depth', id: data.id, ok: false }); return; }
     try {
@@ -48,4 +53,4 @@ self.onmessage = async ({ data }) => {
       postMessage({ type: 'depth', id: data.id, ok: false, error: String(e.message || e) });
     }
   }
-};
+}
