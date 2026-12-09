@@ -59,7 +59,7 @@ export class World3D {
     this.backend = 'loading'; this.lastMs = 0; this.running = false; this.origin = null;
     this.phase = 0; this.leanNow = 0; this.hView = null; this._prevView = null;
 
-    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: !mobile, powerPreference: 'high-performance' });
+    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: !mobile, stencil: true, powerPreference: 'high-performance' });
     this.renderer.setPixelRatio(Math.min(2, devicePixelRatio || 1));
     this.scene = new THREE.Scene();
     // holes (places no photo saw) fade sky → horizon haze → road grey instead of flashing bright blue
@@ -421,8 +421,14 @@ export class World3D {
       }).sort((p, q) => p.score - q.score);
       // only the few best photos are drawn: fewer misregistered layers, less clutter
       const maxShow = this.mobile ? 3 : 4;
+      // the best photo always wins: it is drawn first and marks its pixels in the stencil buffer;
+      // other photos may only fill pixels it left empty, so a neighbour's slightly-off geometry
+      // (raised road slabs, shards) can never cover it
       ranked.forEach((r, k) => {
-        r.fr.mat.polygonOffsetFactor = -1; r.fr.mat.polygonOffsetUnits = -(ranked.length - k) * 60; r.fr.mesh.renderOrder = k;
+        const m = r.fr.mat; m.polygonOffset = false; m.stencilWrite = true; m.stencilFail = THREE.KeepStencilOp; m.stencilZFail = THREE.KeepStencilOp;
+        if (k === 0) { m.stencilFunc = THREE.AlwaysStencilFunc; m.stencilRef = 1; m.stencilZPass = THREE.ReplaceStencilOp; }
+        else { m.stencilFunc = THREE.EqualStencilFunc; m.stencilRef = 0; m.stencilZPass = THREE.KeepStencilOp; }
+        r.fr.mesh.renderOrder = k;
         r.fr.mesh.visible = k < maxShow && r.score < 60;
       });
       this.renderer.render(this.scene, this.cam);
