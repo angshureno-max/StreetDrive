@@ -92,7 +92,7 @@ export class World3D {
       r && r(m.ok ? m : null);
     }
   }
-  _status() { this.onStatus && this.onStatus(`3D world · ${this.backend.replace('/', ' · ')} · ${Math.round(this.lastMs)} ms · cache ${Math.min(this.cacheM, Math.round(this.cachedM))}/${this.cacheM} m`, true); }
+  _status() { this.onStatus && this.onStatus(`3D world · ${this.backend.replace('/', ' · ')} · ${Math.round(this.photoMs || this.lastMs)} ms/photo · cache ${Math.min(this.cacheM, Math.round(this.cachedM))}/${this.cacheM} m`, true); }
   _depth(img) {
     if (!this.aiOn) return Promise.resolve(null);
     const id = ++this.reqId;
@@ -142,8 +142,8 @@ export class World3D {
   }
   _camH(f) { return f.camType === 'spherical' ? 2.2 : 1.8; }      // typical mount heights (m)
   _spacing() {   // stable spacing: from speed, widened only if the AI can't keep up; 2 m steps so the plan doesn't thrash
-    const mps = this.speed / 3.6, aiNeed = this.aiOn ? mps * ((this.msEma || 400) / 1000) * 1.25 : 0;
-    return Math.min(30, Math.ceil(Math.max(4, mps * 0.45, aiNeed) / 2) * 2);
+    const mps = this.speed / 3.6, aiNeed = this.aiOn ? mps * ((this.photoMs || (this.msEma || 400) * 2) / 1000) * 1.2 : 0;
+    return Math.min(40, Math.ceil(Math.max(4, mps * 0.45, aiNeed) / 2) * 2);
   }
   _plan() {   // photos to show next, spaced by distance, out to cacheM metres ahead
     const out = []; let j = this.cur, run = 0; const sp = this._spacing();
@@ -216,11 +216,14 @@ export class World3D {
         const sw = Math.min(pano ? 1536 : 1024, bmp.width), sh = Math.round(sw / aspect);
         const sc = document.createElement('canvas'); sc.width = sw; sc.height = sh;
         const sg = sc.getContext('2d', { willReadFrequently: true }); sg.drawImage(bmp, 0, 0, sw, sh);
-        const src = sg.getImageData(0, 0, sw, sh), project = makeProject(f, aspect);
+        const src = sg.getImageData(0, 0, sw, sh), project = makeProject(f, aspect), t0 = performance.now();
         for (const v of viewsFor(f, aspect, this.mobile ? 320 : 384)) {
           const r = await this._depth(renderView(src, v, project, pano));
           if (r) views.push({ ...v, disp: median3(r.bits === 16 ? new Uint16Array(r.buf) : new Uint8Array(r.buf), r.w, r.h), dw: r.w, dh: r.h });
         }
+        // time per PHOTO (all its views) drives the spacing, not time per view
+        const per = (performance.now() - t0) / Math.max(1, this.dataInflight.size);
+        if (views.length) this.photoMs = this.photoMs ? this.photoMs * 0.8 + per * 0.2 : per;
       }
       bmp.close && bmp.close();
       if (this.track[i] === f) this.data.set(i, { blob, aspect, views });
@@ -430,7 +433,7 @@ export class World3D {
   debug() {
     return { cur: this.cur, next: this.next, t: +this.t.toFixed(2), track: this.track.length, plan: this._plan().length, spacing: this._spacing(),
       data: this.data.size, dataInflight: [...this.dataInflight], meshes: this.frames.size, building: [...this.inflight], depthQueue: this.depthWait.size,
-      cachedM: Math.round(this.cachedM), lastFits: this.lastFits, fromDisk: this.fromDisk || 0, msEma: Math.round(this.msEma || 0), timeouts: this.timeouts || 0, askedMore: this._askedMore, pumping: !!this._pumping };
+      cachedM: Math.round(this.cachedM), photoMs: Math.round(this.photoMs || 0), lastFits: this.lastFits, fromDisk: this.fromDisk || 0, msEma: Math.round(this.msEma || 0), timeouts: this.timeouts || 0, askedMore: this._askedMore, pumping: !!this._pumping };
   }
   pause() { this.running = false; this.playing = false; }
   resume() { if (!this.running) { this.running = true; this._last = performance.now(); requestAnimationFrame(t => this._loop(t)); } }
