@@ -326,14 +326,24 @@ export class World3D {
         if (facing < 0.12) return false;                                      // edge-on → stretched across a depth jump
         return mx / mn < (mx > 60 ? 1.8 : 1.45);
       };
+      // main photo: keep almost everything, drop only extreme stretches (edge-on AND a big depth jump)
+      const okFull = (q) => {
+        let mn = 1e9, mx = 0; for (const k of q) { mn = Math.min(mn, rng[k]); mx = Math.max(mx, rng[k]); }
+        if (mn <= 2.0) return false; if (mx / mn < 2.2) return true;
+        const [i0, i1, i2] = q, ax = pos[i1 * 3] - pos[i0 * 3], ay = pos[i1 * 3 + 1] - pos[i0 * 3 + 1], az = pos[i1 * 3 + 2] - pos[i0 * 3 + 2];
+        const bx = pos[i2 * 3] - pos[i0 * 3], by = pos[i2 * 3 + 1] - pos[i0 * 3 + 1], bz = pos[i2 * 3 + 2] - pos[i0 * 3 + 2];
+        let nx = ay * bz - az * by, ny = az * bx - ax * bz, nz = ax * by - ay * bx; const nl = Math.hypot(nx, ny, nz) || 1;
+        const cx = (pos[i0 * 3] + pos[i1 * 3] + pos[i2 * 3]) / 3 - C[0], cy = (pos[i0 * 3 + 1] + pos[i1 * 3 + 1] + pos[i2 * 3 + 1]) / 3 - C[1], cz = (pos[i0 * 3 + 2] + pos[i1 * 3 + 2] + pos[i2 * 3 + 2]) / 3 - C[2];
+        return Math.abs((nx * cx + ny * cy + nz * cz) / nl / (Math.hypot(cx, cy, cz) || 1)) > 0.035;
+      };
       for (let y = 0; y < GY; y++) {
         if (pano && y / GY > 0.76) continue;          // 360° nadir = the camera carrier; neighbouring photos cover that road
         for (let x = 0; x < GX; x++) {
           const i0 = y * (GX + 1) + x, i1 = i0 + 1, i2 = i0 + GX + 1, i3 = i2 + 1;
           if (ok([i0, i1, i2])) idx.push(i0, i2, i1);
           if (ok([i1, i2, i3])) idx.push(i1, i2, i3);
-          if (Math.min(rng[i0], rng[i1], rng[i2]) > 2.0) idxFull.push(i0, i2, i1);
-          if (Math.min(rng[i1], rng[i2], rng[i3]) > 2.0) idxFull.push(i1, i2, i3);
+          if (okFull([i0, i1, i2])) idxFull.push(i0, i2, i1);
+          if (okFull([i1, i2, i3])) idxFull.push(i1, i2, i3);
         }
       }
       const posA = new THREE.BufferAttribute(pos, 3), uvA = new THREE.BufferAttribute(uv, 2);
