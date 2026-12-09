@@ -74,7 +74,7 @@ export function renderView(src, v, project, pano) {
 
 // 3×3 median: removes speckle that makes walls look wavy, keeps object edges
 export function median3(d, w, h) {
-  const o = new Uint8Array(d.length), win = new Array(9);
+  const o = new d.constructor(d.length), win = new Array(9);
   for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
     let n = 0;
     for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
@@ -91,5 +91,5 @@ export function sampleDisp(vd, px, py) {
   const x0 = Math.max(0, Math.min(dw - 2, Math.floor(fx))), y0 = Math.max(0, Math.min(dh - 2, Math.floor(fy)));
   const ax = Math.max(0, Math.min(1, fx - x0)), ay = Math.max(0, Math.min(1, fy - y0));
   const a = disp[y0 * dw + x0], b = disp[y0 * dw + x0 + 1], c = disp[(y0 + 1) * dw + x0], d = disp[(y0 + 1) * dw + x0 + 1];
-  return ((a * (1 - ax) + b * ax) * (1 - ay) + (c * (1 - ax) + d * ax) * ay) / 255;
+  return ((a * (1 - ax) + b * ax) * (1 - ay) + (c * (1 - ax) + d * ax) * ay) / (vd.disp.BYTES_PER_ELEMENT === 2 ? 65535 : 255);
 }

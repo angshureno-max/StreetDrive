@@ -39,7 +39,7 @@ export const offline = {
     try {
       const r = await tx('readonly', s => s.get(id)); if (!r) return null;
       const views = [];
-      for (const v of r.views) views.push({ ...v.p, disp: await gunz(v.d) });
+      for (const v of r.views) { const u8 = await gunz(v.d); views.push({ ...v.p, disp: v.p.bits === 16 ? new Uint16Array(u8.buffer, u8.byteOffset, u8.byteLength >> 1) : u8 }); }
       tx('readwrite', s => { r.ts = Date.now(); s.put(r); }).catch(() => {});   // LRU touch
       return { meta: r.meta, blob: r.blob, aspect: r.aspect, views };
     } catch (e) { return null; }
@@ -48,7 +48,7 @@ export const offline = {
     if (!this.enabled) return;
     try {
       const vs = []; let bytes = blob.size;
-      for (const v of views) { const { disp, ...p } = v; const d = await gz(disp); bytes += d.b.byteLength; vs.push({ p, d }); }
+      for (const v of views) { const { disp, _t, ...p } = v; p.bits = disp.BYTES_PER_ELEMENT * 8; const d = await gz(new Uint8Array(disp.buffer, disp.byteOffset, disp.byteLength)); bytes += d.b.byteLength; vs.push({ p, d }); }
       await tx('readwrite', s => s.put({ id, meta, blob, aspect, views: vs, bytes, ts: Date.now(), lat: meta.lat, lng: meta.lng }));
       this._since = (this._since || 0) + 1;
       if (this._since >= 25) { this._since = 0; this.evict(); }

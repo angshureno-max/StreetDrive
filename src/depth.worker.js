@@ -37,10 +37,13 @@ self.onmessage = async ({ data }) => {
     try {
       const t0 = performance.now();
       const img = new RawImage(new Uint8ClampedArray(data.buf), data.w, data.h, 4);
-      const { depth } = await est(img);           // 1-channel uint8, near = bright
-      const out = depth.channels === 1 ? depth.data : depth.grayscale().data;
-      const copy = new Uint8Array(out);           // own buffer so it can be transferred
-      postMessage({ type: 'depth', id: data.id, ok: true, w: depth.width, h: depth.height, buf: copy.buffer, ms: performance.now() - t0 }, [copy.buffer]);
+      // full-precision model output (not the 8-bit preview): 16-bit, near = high
+      const { predicted_depth: pd } = await est(img);
+      const [h, w] = pd.dims.slice(-2), src = pd.data;
+      let mn = Infinity, mx = -Infinity; for (let k = 0; k < src.length; k++) { const v = src[k]; if (v < mn) mn = v; if (v > mx) mx = v; }
+      const out = new Uint16Array(src.length), sc = 65535 / Math.max(1e-9, mx - mn);
+      for (let k = 0; k < src.length; k++) out[k] = Math.round((src[k] - mn) * sc);
+      postMessage({ type: 'depth', id: data.id, ok: true, w, h, bits: 16, buf: out.buffer, ms: performance.now() - t0 }, [out.buffer]);
     } catch (e) {
       postMessage({ type: 'depth', id: data.id, ok: false, error: String(e.message || e) });
     }

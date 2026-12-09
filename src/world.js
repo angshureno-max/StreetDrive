@@ -219,7 +219,7 @@ export class World3D {
         const src = sg.getImageData(0, 0, sw, sh), project = makeProject(f, aspect);
         for (const v of viewsFor(f, aspect, this.mobile ? 320 : 384)) {
           const r = await this._depth(renderView(src, v, project, pano));
-          if (r) views.push({ ...v, disp: median3(new Uint8Array(r.buf), r.w, r.h), dw: r.w, dh: r.h });
+          if (r) views.push({ ...v, disp: median3(r.bits === 16 ? new Uint16Array(r.buf) : new Uint8Array(r.buf), r.w, r.h), dw: r.w, dh: r.h });
         }
       }
       bmp.close && bmp.close();
@@ -271,6 +271,7 @@ export class World3D {
       let fits = views.map(fit);
       const good = fits.filter(Boolean);
       const fallback = good.length ? { a: good.map(g => g.a).sort((p, q) => p - q)[good.length >> 1], b: good.map(g => g.b).sort((p, q) => p - q)[good.length >> 1] } : (this.lastAB || { a: 0.35, b: 1 / 60 });
+      this.lastFits = fits.map(g => g ? { a: +g.a.toFixed(3), b: +g.b.toFixed(4) } : null);
       fits = fits.map(g => g || fallback); this.lastAB = fallback;
       const vt = views.map(v => [Math.tan(v.hf * D2R / 2), Math.tan(v.vf * D2R / 2)]);
       // range along a camera ray: blend every view that sees it, favouring view centres
@@ -410,7 +411,7 @@ export class World3D {
   debug() {
     return { cur: this.cur, next: this.next, t: +this.t.toFixed(2), track: this.track.length, plan: this._plan().length, spacing: this._spacing(),
       data: this.data.size, dataInflight: [...this.dataInflight], meshes: this.frames.size, building: [...this.inflight], depthQueue: this.depthWait.size,
-      cachedM: Math.round(this.cachedM), fromDisk: this.fromDisk || 0, msEma: Math.round(this.msEma || 0), timeouts: this.timeouts || 0, askedMore: this._askedMore, pumping: !!this._pumping };
+      cachedM: Math.round(this.cachedM), lastFits: this.lastFits, fromDisk: this.fromDisk || 0, msEma: Math.round(this.msEma || 0), timeouts: this.timeouts || 0, askedMore: this._askedMore, pumping: !!this._pumping };
   }
   pause() { this.running = false; this.playing = false; }
   resume() { if (!this.running) { this.running = true; this._last = performance.now(); requestAnimationFrame(t => this._loop(t)); } }
