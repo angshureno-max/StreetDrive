@@ -204,20 +204,23 @@ function pump() {
 /* ---------- free drive: path picked from all imagery within ~200 m ahead ---------- */
 const sdeg = (a, b) => ((a - b) % 360 + 540) % 360 - 180;
 let aiHead = 0, extending = null;
-async function spatialPath(from, head, meters, exclude) {
-  const out = []; let p = { lat: from.lat, lng: from.lng }, h = head, run = 0, prevSeq = from.seq;
+async function spatialPath(from, head, meters, exclude, onChunk) {
+  const out = []; let p = { lat: from.lat, lng: from.lng }, h = head, run = 0, prevSeq = from.seq, sent = 0;
   const step = Math.max(5, Math.min(14, aiKmh() / 3.6 * 0.45));          // metres between picked photos
   let pool = [], poolC = null, poolFrom = null;
   const loadPool = async () => {
     const r = h * Math.PI / 180, k = Math.cos(p.lat * Math.PI / 180);
     poolFrom = { lat: p.lat, lng: p.lng };
-    poolC = { lat: p.lat + Math.cos(r) * 90 / 110574, lng: p.lng + Math.sin(r) * 90 / (111320 * k) };
-    const data = await mly.imagesInBbox(bboxAround(poolC, 130), 'id,geometry,computed_compass_angle,is_pano,sequence', 2000);
+    poolC = { lat: p.lat + Math.cos(r) * 80 / 110574, lng: p.lng + Math.sin(r) * 80 / (111320 * k) };
+    const data = await mly.imagesInBbox(bboxAround(poolC, 100), 'id,geometry,computed_compass_angle,is_pano,sequence', 600);   // ~1 s query
     pool = data.filter(x => x.geometry).map(x => ({ id: x.id, lat: x.geometry.coordinates[1], lng: x.geometry.coordinates[0], compass: x.computed_compass_angle ?? 0, pano: !!x.is_pano, seq: x.sequence }));
   };
   await loadPool();
   while (run < meters) {
-    if (hav(p, poolFrom) > 120) await loadPool();      // area search covers ~200 m ahead; refresh after 120 m
+    if (hav(p, poolFrom) > 130) {                      // area search covers ~180 m ahead; refresh after 130 m
+      if (onChunk && out.length > sent) { onChunk(out.slice(sent)); sent = out.length; }   // hand finished path to the 3D cache now
+      await loadPool();
+    }
     let best = null, bs = 1e9;
     for (const [lo, hi, tol] of [[0.6, 2.5, 30], [0.4, 5, 45], [0.3, 8, 60]]) {
       for (const q of pool) {
@@ -234,6 +237,7 @@ async function spatialPath(from, head, meters, exclude) {
     exclude.add(best.id); out.push(best); run += hav(p, best);
     h = (h + sdeg(brg(p, best), h) * 0.5 + 360) % 360; p = best; prevSeq = best.seq;
   }
+  if (onChunk && out.length > sent) onChunk(out.slice(sent));
   return { list: out, head: h };
 }
 async function startFreeDrive(heading) {
@@ -249,9 +253,9 @@ function extendFree() {
     const known = ai.track.filter(x => x.lat !== undefined && !x.bad);
     const last = known[known.length - 1] || ai.track[ai.track.length - 1];
     if (!last || last.lat === undefined) return false;
-    const res = await spatialPath(last, aiHead, 400, new Set(ai.track.map(x => x.id)));
+    const res = await spatialPath(last, aiHead, 450, new Set(ai.track.map(x => x.id)), chunk => ai.append(chunk));
     if (!res.list.length) return false;
-    aiHead = res.head; ai.append(res.list); return true;
+    aiHead = res.head; return true;
   })().finally(() => { extending = null; });
   return extending;
 }

@@ -178,9 +178,9 @@ export class World3D {
       // remaining road in the track; ask for more while there is still cacheM + 200 m left
       let restM = 0, pj = this.track[this.cur];
       for (let k = this.cur + 1; k < this.track.length; k++) { const q = this.track[k]; if (q.bad) continue; if (q.lat === undefined) { restM = 1e9; break; } restM += hav(pj, q); pj = q; }
-      if (restM < this.cacheM + 200 && !this._askedMore && this.onNeedMore) {
+      if (restM < this.cacheM + 400 && !this._askedMore && this.onNeedMore) {
         this._askedMore = true;
-        Promise.resolve(this.onNeedMore()).catch(() => {}).finally(() => setTimeout(() => { this._askedMore = false; }, 6000));
+        Promise.resolve(this.onNeedMore()).catch(() => {}).finally(() => setTimeout(() => { this._askedMore = false; }, 1500));
       }
     } catch (e) { this.onStatus && this.onStatus('3D world: ' + e.message, false); }
     finally {
