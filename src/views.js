@@ -114,3 +114,30 @@ export function backgroundLayer(disp, w, h, r = 8, thrFrac = 0.06) {
     for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) { const yy = y + dy, xx = x + dx; if (yy >= 0 && yy < h && xx >= 0 && xx < w) mask[yy * w + xx] = 0; }
   return { bg, mask, count: n };
 }
+
+// Thin structures (bare branches, wires, railings) can't be meshed as 3D slivers without
+// shattering into shards; flatten them onto the background behind them. Thick objects
+// (trunks, people, poles, cars) survive a morphological opening and stay 3D.
+export function flattenThin(disp, w, h, r = 8, thrFrac = 0.06, open = 2) {
+  const { bg } = backgroundLayer(disp, w, h, r, thrFrac);
+  const max = disp.BYTES_PER_ELEMENT === 2 ? 65535 : 255, thr = thrFrac * max;
+  const fg = new Uint8Array(w * h); for (let i = 0; i < w * h; i++) fg[i] = disp[i] - bg[i] > thr ? 1 : 0;
+  const morph = (src, keepIfAll) => {          // square erode (keepIfAll) / dilate
+    const tmp = new Uint8Array(w * h), out = new Uint8Array(w * h);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      let v = keepIfAll ? 1 : 0;
+      for (let k = -open; k <= open; k++) { const s = src[y * w + Math.min(w - 1, Math.max(0, x + k))]; if (keepIfAll ? !s : s) { v = keepIfAll ? 0 : 1; break; } }
+      tmp[y * w + x] = v;
+    }
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      let v = keepIfAll ? 1 : 0;
+      for (let k = -open; k <= open; k++) { const s = tmp[Math.min(h - 1, Math.max(0, y + k)) * w + x]; if (keepIfAll ? !s : s) { v = keepIfAll ? 0 : 1; break; } }
+      out[y * w + x] = v;
+    }
+    return out;
+  };
+  const opened = morph(morph(fg, true), false);
+  const out = new disp.constructor(disp);
+  let n = 0; for (let i = 0; i < w * h; i++) if (fg[i] && !opened[i]) { out[i] = bg[i]; n++; }
+  return { disp: out, thin: n };
+}

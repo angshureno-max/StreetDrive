@@ -5,7 +5,7 @@
 import * as THREE from 'three';
 import { hav, toFrame } from './geo.js';
 import { TRAVEL, bodyMotion } from './travel.js';
-import { makeProject, viewsFor, viewToCam, camToView, renderView, median3, sampleDisp, backgroundLayer } from './views.js';
+import { makeProject, viewsFor, viewToCam, camToView, renderView, median3, sampleDisp, backgroundLayer, flattenThin } from './views.js';
 import { offline } from './store.js';
 
 const D2R = Math.PI / 180, MAX_RANGE = 150;
@@ -279,7 +279,8 @@ export class World3D {
       c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height); bmp.close && bmp.close();
       const aspect = c.width / c.height;
 
-      const views = d.views || [];
+      // flatten thin structures (branches, wires) onto their background before meshing
+      const views = (d.views || []).map(v => (v.flat ? v : Object.assign(v, { disp: flattenThin(v.disp, v.dw, v.dh).disp, flat: true })));
       const R = rotMat(f.rot) || rotFromHeading(f.compass || 0);
       const C = this._enu(f), H = this._camH(f), ray = makeRay(f, aspect);
 
