@@ -96,7 +96,7 @@ export class World3D {
     const id = ++this.reqId;
     return new Promise(res => {
       this.depthWait.set(id, res);
-      setTimeout(() => { if (this.depthWait.has(id)) { this.depthWait.delete(id); res(null); } }, 20000);
+      setTimeout(() => { if (this.depthWait.has(id)) { this.depthWait.delete(id); this.timeouts = (this.timeouts || 0) + 1; res(null); } }, 6000);
       this.worker.postMessage({ type: 'depth', id, w: img.width, h: img.height, buf: img.data.buffer }, [img.data.buffer]);
     });
   }
@@ -194,7 +194,8 @@ export class World3D {
     const f = this.track[i]; if (!f || !f.url) return;
     this.dataInflight.add(i);
     try {
-      const blob = await (await fetch(f.url)).blob();
+      const ctl = new AbortController(), tmo = setTimeout(() => ctl.abort(), 12000);   // a stuck download must not block the cache
+      const blob = await (await fetch(f.url, { signal: ctl.signal })).blob(); clearTimeout(tmo);
       const bmp = await createImageBitmap(blob);
       const pano = f.camType === 'spherical' || f.camType === 'equirectangular';
       const aspect = bmp.width / bmp.height;
@@ -380,6 +381,11 @@ export class World3D {
     requestAnimationFrame(t => this._loop(t));
   }
   _msg(s) { if (this._lastMsg === s) return; this._lastMsg = s; this.msgEl.textContent = s; this.msgEl.style.display = s ? 'block' : 'none'; }
+  debug() {
+    return { cur: this.cur, next: this.next, t: +this.t.toFixed(2), track: this.track.length, plan: this._plan().length, spacing: this._spacing(),
+      data: this.data.size, dataInflight: [...this.dataInflight], meshes: this.frames.size, building: [...this.inflight], depthQueue: this.depthWait.size,
+      cachedM: Math.round(this.cachedM), msEma: Math.round(this.msEma || 0), timeouts: this.timeouts || 0, askedMore: this._askedMore, pumping: !!this._pumping };
+  }
   pause() { this.running = false; this.playing = false; }
   resume() { if (!this.running) { this.running = true; this._last = performance.now(); requestAnimationFrame(t => this._loop(t)); } }
   dispose() { this.pause(); this._clearFrames(); this.worker.terminate(); this._ro.disconnect(); this.renderer.dispose(); }

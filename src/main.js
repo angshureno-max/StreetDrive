@@ -515,5 +515,6 @@ $('tokGo').onclick = () => { const v = $('tokIn').value.trim(); if (!/^MLY\|/.te
 { const sm = store.get('sd_min'); if (sm === '1' || (sm === null && MOBILE)) { document.body.classList.add('min'); $('minBtn').textContent = '+'; } }
 document.addEventListener('visibilitychange', () => { if (document.hidden) stopAll(); });
 setTravel(travel); setLevel(level); ui(); updPre();
+window.__sd = { ai: () => ai && ai.debug ? ai.debug() : null, extending: () => !!extending };   // diagnostics
 $('r3dBtn').classList.toggle('on', render3d); $('r3dBtn').textContent = render3d ? '3D' : 'Glide';
 if (!NATIVE && 'serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('./sw.js').catch(() => {});
