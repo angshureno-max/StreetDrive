@@ -311,7 +311,7 @@ export class World3D {
         uv[p * 2] = u; uv[p * 2 + 1] = 1 - v;
       }
       // triangles, skipping "rubber sheets" across depth edges and the camera-car at the nadir
-      const idx = [];
+      const idx = [], idxFull = [];   // idxFull: no edge trimming (used when this is the main photo)
       // skip depth edges, and anything within 2 m of the lens (the capture rider/vehicle)
       // keep a triangle unless it's a stretched "rubber sheet": edge-on to the camera ray and not road-like
       const ok = (q) => {
@@ -332,23 +332,25 @@ export class World3D {
           const i0 = y * (GX + 1) + x, i1 = i0 + 1, i2 = i0 + GX + 1, i3 = i2 + 1;
           if (ok([i0, i1, i2])) idx.push(i0, i2, i1);
           if (ok([i1, i2, i3])) idx.push(i1, i2, i3);
+          if (Math.min(rng[i0], rng[i1], rng[i2]) > 2.0) idxFull.push(i0, i2, i1);
+          if (Math.min(rng[i1], rng[i2], rng[i3]) > 2.0) idxFull.push(i1, i2, i3);
         }
       }
-      const geo = new THREE.BufferGeometry();
-      geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-      geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
-      geo.setIndex(idx.length > 65535 ? new THREE.Uint32BufferAttribute(idx, 1) : new THREE.Uint16BufferAttribute(idx, 1));
+      const posA = new THREE.BufferAttribute(pos, 3), uvA = new THREE.BufferAttribute(uv, 2);
+      const mk = ix => { const g = new THREE.BufferGeometry(); g.setAttribute('position', posA); g.setAttribute('uv', uvA);
+        g.setIndex(ix.length > 65535 ? new THREE.Uint32BufferAttribute(ix, 1) : new THREE.Uint16BufferAttribute(ix, 1)); return g; };
+      const geo = mk(idx), geoFull = mk(idxFull);
       const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace; tex.minFilter = THREE.LinearFilter; tex.generateMipmaps = false;
       if (pano) { tex.wrapS = THREE.RepeatWrapping; }
       const mat = new THREE.MeshBasicMaterial({ map: tex, side: THREE.DoubleSide, polygonOffset: true, fog: true });
       const mesh = new THREE.Mesh(geo, mat); mesh.frustumCulled = false;
       this.scene.add(mesh);
       const fwd = camToWorld(R, [0, 0, 1]);
-      this.frames.set(i, { i, f, mesh, mat, tex, C, pano, head: (Math.atan2(fwd[0], fwd[1]) / D2R + 360) % 360, depth: views.length > 0 });
+      this.frames.set(i, { i, f, mesh, mat, tex, C, pano, geoCut: geo, geoFull, head: (Math.atan2(fwd[0], fwd[1]) / D2R + 360) % 360, depth: views.length > 0 });
     } catch (e) { this.track[i].bad = true; if (this.next === i) this.next = -1; }
     finally { this.inflight.delete(i); }
   }
-  _dispose(fr) { this.scene.remove(fr.mesh); fr.mesh.geometry.dispose(); fr.mat.dispose(); fr.tex.dispose(); }
+  _dispose(fr) { this.scene.remove(fr.mesh); fr.geoCut.dispose(); fr.geoFull.dispose(); fr.mat.dispose(); fr.tex.dispose(); }
   _clearFrames() { for (const f of this.frames.values()) this._dispose(f); this.frames.clear(); }
 
   /* ---------- control ---------- */
@@ -429,6 +431,7 @@ export class World3D {
         if (k === 0) { m.stencilFunc = THREE.AlwaysStencilFunc; m.stencilRef = 1; m.stencilZPass = THREE.ReplaceStencilOp; }
         else { m.stencilFunc = THREE.EqualStencilFunc; m.stencilRef = 0; m.stencilZPass = THREE.KeepStencilOp; }
         r.fr.mesh.renderOrder = k;
+        r.fr.mesh.geometry = k === 0 ? r.fr.geoFull : r.fr.geoCut;   // main photo: whole surface, no holes at outlines
         r.fr.mesh.visible = k < maxShow && r.score < 60;
       });
       this.renderer.render(this.scene, this.cam);
