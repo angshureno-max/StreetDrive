@@ -96,6 +96,7 @@ export class AIDrive {
     this.setTrack(list.map(id => ({ id })), 'sequence');
   }
   get current() { return this.track[this.cur]; }
+  append(list) { const have = new Set(this.track.map(f => f.id)); this.track.push(...list.filter(f => !have.has(f.id))); this._pump(); }
 
   /* ---------- loading ---------- */
   async _ensureMeta(from, to) {

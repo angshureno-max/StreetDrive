@@ -201,15 +201,56 @@ function pump() {
 }
 
 /* ================= AI DRIVE ================= */
+let aiHops = 0;
+async function continueAI() {
+  const f = ai.current; if (!f || f.lat === undefined) return false;
+  let head = f.compass || 0;
+  if (trail.length >= 3) { const a = trail[trail.length - 3], b = trail[trail.length - 1]; if (hav({ lat: a[0], lng: a[1] }, { lat: b[0], lng: b[1] }) > 2) head = brg({ lat: a[0], lng: a[1] }, { lat: b[0], lng: b[1] }); }
+  const h = head * Math.PI / 180, k = Math.cos(f.lat * Math.PI / 180);
+  const ahead = { lat: f.lat + Math.cos(h) * 25 / 110574, lng: f.lng + Math.sin(h) * 25 / (111320 * k) };
+  const data = await mly.imagesInBbox(bboxAround(ahead, 35), 'id,geometry,computed_compass_angle,is_pano,sequence', 300);
+  const have = new Set(ai.track.map(x => x.id));
+  let best = null, bs = 1e9;
+  for (const x of data) {
+    if (!x.geometry || have.has(x.id) || x.sequence === f.seq) continue;
+    const g = x.geometry.coordinates, q = { lat: g[1], lng: g[0] }, d = hav(ahead, q);
+    const ad = x.is_pano ? 0 : Math.abs(((x.computed_compass_angle - head) % 360 + 540) % 360 - 180);
+    if (ad > 60) continue;
+    const sc = d + ad * 0.4 - (x.is_pano ? 4 : 0) + (hav(f, q) < 5 ? 15 : 0);
+    if (sc < bs) { bs = sc; best = { ...x, q }; }
+  }
+  if (!best) return false;
+  const ids = await mly.sequenceIds(best.sequence); const i = ids.indexOf(best.id); if (i < 0) return false;
+  // pick the sequence direction that leads away from us along our heading
+  const fwdIds = ids.slice(i), revIds = ids.slice(0, i + 1).reverse();
+  let useFwd = true;
+  const probe = await mly.imagesById([ids[Math.min(ids.length - 1, i + 3)], ids[Math.max(0, i - 3)]], 'id,geometry');
+  if (probe.length === 2) {
+    const pf = probe[0].geometry.coordinates, pr = probe[1].geometry.coordinates;
+    const score = p => Math.abs(((brg(best.q, { lat: p[1], lng: p[0] }) - head) % 360 + 540) % 360 - 180);
+    useFwd = score(pf) <= score(pr);
+  }
+  ai.append((useFwd ? fwdIds : revIds).map(id => ({ id })));
+  toast('Continuing on the next recorded stretch', 1800);
+  return true;
+}
+
 function ensureAI() {
   if (ai) return ai;
   document.body.classList.toggle('world', render3d);
   const Renderer = render3d ? World3D : AIDrive;
   ai = new Renderer({
     canvas: $(render3d ? 'worldCanvas' : 'glideCanvas'), msg: $('glideMsg'), mly, mobile: MOBILE,
-    onFrame: (f, info) => { setKind(f.pano); onPosition(f, info); },
+    onFrame: (f, info) => { setKind(f.pano); onPosition(f, info); aiHops = 0; },
     onStatus: (s, on) => { const el = $('ai'); el.textContent = s; el.classList.toggle('on', on); },
-    onEnd: () => { auto = false; ui(); setAwake(false); toast('End of available imagery on this road.', 3500); },
+    onEnd: async () => {
+      // end of this recording: hop onto the next one heading the same way and keep going
+      if (ai.dirLabel !== 'route' && aiHops < 5 && auto) {
+        aiHops++;
+        try { if (await continueAI()) { ai.play(); return; } } catch (e) {}
+      }
+      auto = false; ui(); setAwake(false); toast('End of available imagery on this road. Tap ⇄ or search somewhere new.', 3500);
+    },
   });
   ai.setSpeed(aiKmh()); ai.setTravel(travel);
   return ai;
