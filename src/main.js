@@ -201,6 +201,61 @@ function pump() {
 }
 
 /* ================= AI DRIVE ================= */
+
+/* ---------- free drive: path picked from all imagery within ~200 m ahead ---------- */
+const sdeg = (a, b) => ((a - b) % 360 + 540) % 360 - 180;
+let aiHead = 0, extending = null;
+async function spatialPath(from, head, meters, exclude) {
+  const out = []; let p = { lat: from.lat, lng: from.lng }, h = head, run = 0, prevSeq = from.seq;
+  const step = Math.max(5, Math.min(14, aiKmh() / 3.6 * 0.45));          // metres between picked photos
+  let pool = [], poolC = null;
+  const loadPool = async () => {
+    const r = h * Math.PI / 180, k = Math.cos(p.lat * Math.PI / 180);
+    poolC = { lat: p.lat + Math.cos(r) * 90 / 110574, lng: p.lng + Math.sin(r) * 90 / (111320 * k) };
+    const data = await mly.imagesInBbox(bboxAround(poolC, 130), 'id,geometry,computed_compass_angle,is_pano,sequence', 2000);
+    pool = data.filter(x => x.geometry).map(x => ({ id: x.id, lat: x.geometry.coordinates[1], lng: x.geometry.coordinates[0], compass: x.computed_compass_angle ?? 0, pano: !!x.is_pano, seq: x.sequence }));
+  };
+  await loadPool();
+  while (run < meters) {
+    if (hav(p, poolC) > 60) await loadPool();
+    let best = null, bs = 1e9;
+    for (const [lo, hi, tol] of [[0.6, 2.5, 30], [0.4, 5, 45], [0.3, 8, 60]]) {
+      for (const q of pool) {
+        if (exclude.has(q.id)) continue;
+        const d = hav(p, q); if (d < step * lo || d > step * hi) continue;
+        const bd = Math.abs(sdeg(brg(p, q), h)); if (bd > tol) continue;
+        const cd = q.pano ? 0 : Math.abs(sdeg(q.compass, h)); if (cd > 55) continue;
+        const sc = Math.abs(d - step) + bd * 0.3 + cd * 0.1 + (q.seq !== prevSeq ? 4 : 0) - (q.pano && prefPano ? 2 : 0) + (q.pano ? 0 : 0);
+        if (sc < bs) { bs = sc; best = q; }
+      }
+      if (best) break;
+    }
+    if (!best) break;
+    exclude.add(best.id); out.push(best); run += hav(p, best);
+    h = (h + sdeg(brg(p, best), h) * 0.5 + 360) % 360; p = best; prevSeq = best.seq;
+  }
+  return { list: out, head: h };
+}
+async function startFreeDrive(heading) {
+  const start = { id: cur.id, lat: cur.lngLat.lat, lng: cur.lngLat.lng, seq: cur.sequenceId };
+  const res = await spatialPath(start, heading, 320, new Set([cur.id]));
+  aiHead = res.head;
+  ai.setTrack([{ id: cur.id }, ...res.list], 'free');
+  return res.list.length;
+}
+function extendFree() {
+  if (extending) return extending;
+  extending = (async () => {
+    const known = ai.track.filter(x => x.lat !== undefined && !x.bad);
+    const last = known[known.length - 1] || ai.track[ai.track.length - 1];
+    if (!last || last.lat === undefined) return false;
+    const res = await spatialPath(last, aiHead, 260, new Set(ai.track.map(x => x.id)));
+    if (!res.list.length) return false;
+    aiHead = res.head; ai.append(res.list); return true;
+  })().finally(() => { extending = null; });
+  return extending;
+}
+
 let aiHops = 0;
 async function continueAI(fromEnd) {
   // fromEnd: extend from the far end of the current track (used by the 200 m look-ahead cache)
@@ -251,13 +306,13 @@ function ensureAI() {
   ai = new Renderer({
     canvas: $(render3d ? 'worldCanvas' : 'glideCanvas'), msg: $('glideMsg'), mly, mobile: MOBILE,
     onFrame: (f, info) => { setKind(f.pano); onPosition(f, info); aiHops = 0; },
-    onNeedMore: () => (ai && ai.dirLabel !== 'route') ? continueAI(true) : false,
+    onNeedMore: () => !ai ? false : ai.dirLabel === 'free' ? extendFree() : ai.dirLabel !== 'route' ? continueAI(true) : false,
     onStatus: (s, on) => { const el = $('ai'); el.textContent = s; el.classList.toggle('on', on); },
     onEnd: async () => {
       // end of this recording: hop onto the next one heading the same way and keep going
       if (ai.dirLabel !== 'route' && aiHops < 5 && auto) {
         aiHops++;
-        try { if (await continueAI()) { ai.play(); return; } } catch (e) {}
+        try { if (await (ai.dirLabel === 'free' ? extendFree() : continueAI())) { ai.play(); return; } } catch (e) {}
       }
       auto = false; ui(); setAwake(false); toast('End of available imagery on this road. Tap ⇄ or search somewhere new.', 3500);
     },
@@ -272,8 +327,13 @@ async function setMode(m) {
     if (!cur && !planned) { toast('Pick a place first'); return; }
     mode = 'ai'; document.body.classList.add('ai'); ensureAI().resume();
     if (!ai.track.length || ai.dirLabel !== 'route') {
-      try { await ai.fromSequence({ id: cur.id, sequenceId: cur.sequenceId }, dirFwd); }
-      catch (e) { toast('Could not load this road: ' + e.message, 4000); }
+      try {
+        let head = cur.computedCompassAngle ?? cur.compassAngle ?? 0;
+        try { head = (await viewer.getPointOfView()).bearing; } catch (e) {}
+        if (!dirFwd) head = (head + 180) % 360;
+        const n = await startFreeDrive(head);
+        if (!n) await ai.fromSequence({ id: cur.id, sequenceId: cur.sequenceId }, dirFwd);
+      } catch (e) { toast('Could not load this road: ' + e.message, 4000); }
     }
     toast('AI Drive: drag to look · double-tap to re-centre', 3000);
   } else {
@@ -341,7 +401,12 @@ function stopAll() {
 }
 function flipDir() {
   dirFwd = !dirFwd; ui(); toast('Direction: ' + (dirFwd ? 'forward' : 'reverse'));
-  if (mode === 'ai' && cur && ai && ai.dirLabel !== 'route') { const f = ai.current; ai.fromSequence({ id: f.id, sequenceId: f.seq || cur.sequenceId }, dirFwd).then(() => { if (auto) ai.play(); }); }
+  if (mode === 'ai' && ai && ai.dirLabel === 'free') {
+    const f = ai.current; if (!f || f.lat === undefined) return;
+    aiHead = (aiHead + 180) % 360;
+    spatialPath(f, aiHead, 320, new Set([f.id])).then(res => { aiHead = res.head; ai.setTrack([{ ...f }, ...res.list], 'free'); if (auto) ai.play(); });
+  }
+  else if (mode === 'ai' && cur && ai && ai.dirLabel !== 'route') { const f = ai.current; ai.fromSequence({ id: f.id, sequenceId: f.seq || cur.sequenceId }, dirFwd).then(() => { if (auto) ai.play(); }); }
   else if (auto && ps && ps.playing) { userStop = true; ps.stop(); userStop = false; hops = 0; playNow(); }
 }
 function ui() {
