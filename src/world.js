@@ -230,9 +230,10 @@ export class World3D {
       }
       // triangles, skipping "rubber sheets" across depth edges and the camera-car at the nadir
       const idx = [];
-      const ok = (q) => { let mn = 1e9, mx = 0; for (const k of q) { mn = Math.min(mn, rng[k]); mx = Math.max(mx, rng[k]); } return mx / mn < (mx > 60 ? 1.6 : 1.25); };
+      // skip depth edges, and anything within 2 m of the lens (the capture rider/vehicle)
+      const ok = (q) => { let mn = 1e9, mx = 0; for (const k of q) { mn = Math.min(mn, rng[k]); mx = Math.max(mx, rng[k]); } return mn > 2.0 && mx / mn < (mx > 60 ? 1.6 : 1.25); };
       for (let y = 0; y < GY; y++) {
-        if (pano && y / GY > 0.88) continue;
+        if (pano && y / GY > 0.76) continue;          // 360° nadir = the camera carrier; neighbouring photos cover that road
         for (let x = 0; x < GX; x++) {
           const i0 = y * (GX + 1) + x, i1 = i0 + 1, i2 = i0 + GX + 1, i3 = i2 + 1;
           if (ok([i0, i1, i2])) idx.push(i0, i2, i1);
