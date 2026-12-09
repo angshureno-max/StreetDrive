@@ -253,7 +253,7 @@ export class World3D {
           const px = (k + 0.5) / 24, py = 0.55 + 0.45 * (j + 0.5) / 16;
           const xv = (px - 0.5) * 2 * tx, yv = (py - 0.5) * 2 * ty, n = Math.hypot(xv, yv, 1);
           const rc = viewToCam(v, xv / n, yv / n, 1 / n), rw = camToWorld(R, rc); if (rw[2] > -0.08) continue;
-          const lam = H / -rw[2]; if (lam > 40 || lam < 2.2) continue;
+          const lam = H / -rw[2]; if (lam > 40 || lam < 3.5) continue;     // skip the carrier (car roof / rider) right below the lens
           S.push([sampleDisp(v, px, py), 1 / (lam / n)]);
         }
         let pts = S, best = null;
@@ -269,8 +269,15 @@ export class World3D {
         return best;
       };
       let fits = views.map(fit);
+      // reject implausible fits (max range under ~8 m) and views that disagree with the others
+      fits = fits.map(g => g && g.b < 0.12 ? g : null);
       const good = fits.filter(Boolean);
       const fallback = good.length ? { a: good.map(g => g.a).sort((p, q) => p - q)[good.length >> 1], b: good.map(g => g.b).sort((p, q) => p - q)[good.length >> 1] } : (this.lastAB || { a: 0.35, b: 1 / 60 });
+      if (good.length >= 2) fits = fits.map(g => {
+        if (!g) return null;
+        for (const d of [0.25, 0.5, 0.8]) { const m = fallback.a * d + fallback.b, x = g.a * d + g.b; if (m > 0.005 && Math.abs(x - m) / m > 0.35) return null; }
+        return g;
+      });
       this.lastFits = fits.map(g => g ? { a: +g.a.toFixed(3), b: +g.b.toFixed(4) } : null);
       fits = fits.map(g => g || fallback); this.lastAB = fallback;
       const vt = views.map(v => [Math.tan(v.hf * D2R / 2), Math.tan(v.vf * D2R / 2)]);
