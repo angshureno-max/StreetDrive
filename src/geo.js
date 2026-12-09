@@ -23,13 +23,27 @@ const G = 'https://graph.mapillary.com';
 export const FRAME_FIELDS = 'id,computed_geometry,geometry,computed_compass_angle,compass_angle,is_pano,thumb_1024_url,thumb_2048_url,sequence,captured_at,computed_rotation,camera_parameters,camera_type';
 
 export class Mly {
+  static coolUntil = 0;
   constructor(token) { this.token = token; }
   async get(path, params) {
     const u = new URL(G + '/' + path);
     u.searchParams.set('access_token', this.token);
     for (const [k, v] of Object.entries(params || {})) u.searchParams.set(k, v);
+    // every API call: 15 s timeout, one retry, and a pause when Mapillary throttles us
     let r;
-    try { r = await fetch(u); } catch (e) { const err = new Error('Network blocked: ' + e.message); err.net = true; throw err; }
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (Mly.coolUntil > Date.now()) await new Promise(res => setTimeout(res, Mly.coolUntil - Date.now()));
+      const ctl = new AbortController(), tmo = setTimeout(() => ctl.abort(), 15000);
+      try { r = await fetch(u, { signal: ctl.signal }); }
+      catch (e) {
+        clearTimeout(tmo);
+        if (attempt === 0) { Mly.coolUntil = Date.now() + 3000; continue; }
+        const err = new Error(e.name === 'AbortError' ? 'Mapillary is not responding (busy or rate-limited) — try again in a minute' : 'Network blocked: ' + e.message); err.net = true; throw err;
+      }
+      clearTimeout(tmo);
+      if (r.status === 429 && attempt === 0) { Mly.coolUntil = Date.now() + 8000; continue; }
+      break;
+    }
     const txt = await r.text(); let j = null; try { j = JSON.parse(txt); } catch (e) {}
     if (!r.ok) {
       const msg = (j && j.error && j.error.message) || ('HTTP ' + r.status);

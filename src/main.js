@@ -109,7 +109,6 @@ function makeViewer(id) {
     component: { cover: false, keyboard: false, sequence: false, zoom: false, bearing: false } });
   viewer.on('image', ev => onImage(ev.image));
   viewer.on('pov', async () => { try { setHeadingArrow((await viewer.getPointOfView()).bearing); } catch (e) {} });
-  try { const cs = viewer._navigator.cacheService; cs.configure({ cellDepth: 3 }); cs._cellDepth = 7; } catch (e) {}
   addEventListener('resize', () => viewer.resize());
 }
 function onImage(img) {
@@ -161,7 +160,7 @@ async function withPause(dirs) {
 }
 
 /* ---- preload 500 m (explore mode) ---- */
-const PRE_R = 500, PRE_MAX = MOBILE ? 90 : 220, PRE_CONC = 4;
+const PRE_R = 500, PRE_MAX = MOBILE ? 40 : 80, PRE_CONC = 2;   // gentle on Mapillary's rate limits
 let preOn = store.get('sd_pre') !== '0', preCenter = null, preBusy = false, preQ = [], preActive = 0, preOk = 0, preTotal = 0;
 const preDone = new Map();
 function updPre() {
@@ -170,8 +169,8 @@ function updPre() {
   const bar = document.createElement('i'); bar.style.width = Math.max(2, (preTotal ? preOk / preTotal : 0) * 60) + 'px'; el.appendChild(bar);
 }
 async function preload(p) {
-  if (!preOn || !viewer || preBusy) return;
-  if (preCenter && hav(preCenter, p) < 150) return;
+  if (!preOn || !viewer || preBusy || mode !== 'explore') return;
+  if (preCenter && hav(preCenter, p) < 250) return;
   if (navigator.connection && navigator.connection.saveData) return;
   preBusy = true; preCenter = p;
   for (const [id, q] of preDone) if (hav(p, q) > PRE_R + 250) preDone.delete(id);
@@ -190,7 +189,7 @@ async function preload(p) {
   updPre(); pump();
 }
 function pump() {
-  const gs = viewer && viewer._navigator && viewer._navigator.graphService; if (!gs || !preOn) return;
+  const gs = viewer && viewer._navigator && viewer._navigator.graphService; if (!gs || !preOn || mode !== 'explore') return;
   while (preActive < PRE_CONC && preQ.length) {
     const it = preQ.shift(); if (preDone.has(it.id)) continue; preDone.set(it.id, it.q); preActive++;
     let fin = false; const done = ok => { if (fin) return; fin = true; clearTimeout(t); preActive--; if (ok) preOk++; updPre(); setTimeout(pump, 0); };
@@ -329,7 +328,7 @@ async function setMode(m) {
     // read the explore view direction BEFORE hiding the viewer (a hidden viewer never answers)
     let povHead = cur ? (cur.computedCompassAngle ?? cur.compassAngle ?? 0) : 0;
     try { if (viewer) povHead = (await Promise.race([viewer.getPointOfView(), new Promise((_, j) => setTimeout(j, 500))])).bearing; } catch (e) {}
-    mode = 'ai'; document.body.classList.add('ai'); ensureAI().resume();
+    mode = 'ai'; document.body.classList.add('ai'); preQ = []; ensureAI().resume();
     if (!ai.track.length || ai.dirLabel !== 'route') {
       try {
         let head = povHead;

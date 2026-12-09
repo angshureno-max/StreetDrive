@@ -153,7 +153,7 @@ export class World3D {
     if (this._pumping) { this._again = true; return; }
     this._pumping = true;
     try {
-      await this._ensureMeta(this.cur, this.cur + 140);
+      await this._ensureMeta(this.cur, this.cur + 80);
       const plan = this._plan();
       const want3d = [this.cur, ...plan.slice(0, this.ahead)];
       if (!(this.t > 0.3 && this.frames.has(this.next))) this.next = plan[0] ?? -1;
