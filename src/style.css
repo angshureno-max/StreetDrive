@@ -93,3 +93,12 @@ body.min #travelSeg{display:flex!important}
 body:not(.world) #worldCanvas{display:none}
 body.world #glideCanvas{display:none}
 body:not(.ai) #r3dBtn{display:none}
+
+#offPanel{top:calc(112px + var(--st));left:calc(8px + var(--sl));right:calc(8px + var(--sr));max-width:420px;padding:12px;display:flex;flex-direction:column;gap:10px;z-index:12}
+#offPanel .chk{display:flex;gap:10px;align-items:flex-start;line-height:1.35}
+#offPanel input[type=checkbox]{width:22px;height:22px;accent-color:var(--acc);flex:none}
+#offPanel select{background:#1b1f25;border:1px solid #2c323a;color:var(--ink);border-radius:8px;padding:8px;font-size:15px;margin-left:auto}
+#offUse{font-variant-numeric:tabular-nums;color:#cfe3ff}
+#offPanel .note{font-size:12px;color:var(--dim);line-height:1.4}
+#offClear.arm{background:#b3261e;border-color:#b3261e;color:#fff}
+#offBtn.on{background:#1d3a28;border-color:#2c5c3d;color:#9ff0c0;font-weight:600}

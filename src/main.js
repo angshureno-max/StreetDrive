@@ -9,6 +9,7 @@ import { Mly, hav, brg, bboxAround, geocode, route, matchRoute } from './geo.js'
 import { AIDrive } from './glide.js';
 import { World3D } from './world.js';
 import { TRAVEL, captureClass, CAPTURE_LABEL } from './travel.js';
+import { offline } from './store.js';
 
 const $ = id => document.getElementById(id);
 const store = { get: k => { try { return localStorage.getItem(k); } catch (e) { return null; } }, set: (k, v) => { try { localStorage.setItem(k, v); } catch (e) {} } };
@@ -497,11 +498,32 @@ function toggle3d() {
   ai.dispose(); ai = null;
   if (mode === 'ai') { ensureAI().resume(); if (rest.length) { ai.setTrack(rest, label); if (wasAuto) ai.play(); } }
 }
+/* ---------- offline storage panel ---------- */
+async function refreshOffline() {
+  $('offOn').checked = offline.enabled; $('offLim').value = String(offline.limitMB); $('offBtn').classList.toggle('on', offline.enabled);
+  const u = await offline.usage();
+  let quota = '';
+  try { const e = await navigator.storage.estimate(); if (e.quota) quota = ` · device allows ~${(e.quota / 1073741824).toFixed(1)} GB`; } catch (e) {}
+  $('offUse').textContent = `Saved: ${u.n} photos · ${u.mb.toFixed(0)} MB of ${offline.limitMB >= 1024 ? offline.limitMB / 1024 + ' GB' : offline.limitMB + ' MB'}${quota}`;
+}
+$('offBtn').onclick = () => { $('offPanel').classList.toggle('hide'); $('routePanel').classList.add('hide'); refreshOffline(); };
+$('offClose').onclick = () => $('offPanel').classList.add('hide');
+$('offOn').onchange = e => { offline.enabled = e.target.checked; refreshOffline(); toast(offline.enabled ? 'Saving 3D photos on this device' : 'Not saving new photos (saved ones are kept)'); };
+$('offLim').onchange = e => { offline.limitMB = +e.target.value; offline.evict().then(refreshOffline); };
+let clearArm = null;
+$('offClear').onclick = async () => {
+  const b = $('offClear');
+  if (!clearArm) { b.classList.add('arm'); b.textContent = 'Tap again to delete all saved photos'; clearArm = setTimeout(() => { clearArm = null; b.classList.remove('arm'); b.textContent = 'Delete saved photos'; }, 4000); return; }
+  clearTimeout(clearArm); clearArm = null; b.classList.remove('arm'); b.textContent = 'Delete saved photos';
+  await offline.clear(); refreshOffline(); toast('Saved photos deleted');
+};
+setInterval(() => { if (!$('offPanel').classList.contains('hide')) refreshOffline(); }, 3000);
+if (offline.enabled) offline.persist();
 $('panoBtn').onclick = () => { prefPano = !prefPano; store.set('sd_pano', prefPano ? '1' : '0'); ui(); toast(prefPano ? 'Preferring 360° imagery' : 'Using any imagery'); };
 $('preBtn').onclick = () => { preOn = !preOn; store.set('sd_pre', preOn ? '1' : '0'); ui(); if (!preOn) { preQ = []; updPre(); } else { preCenter = null; lastPos && preload(lastPos); } };
 document.querySelectorAll('#modeSeg button').forEach(b => b.onclick = () => setMode(b.dataset.mode));
 document.querySelectorAll('#travelSeg button').forEach(b => b.onclick = () => { setTravel(b.dataset.travel); toast(T().label + ' view'); });
-$('routeBtn').onclick = () => $('routePanel').classList.toggle('hide');
+$('routeBtn').onclick = () => { $('routePanel').classList.toggle('hide'); $('offPanel').classList.add('hide'); };
 $('rpClose').onclick = () => $('routePanel').classList.add('hide');
 $('rPlan').onclick = planRoute; $('rAi').onclick = driveRouteAI; $('rClassic').onclick = driveRouteClassic;
 async function search() { const q = $('q').value.trim(); if (!q) return; $('q').blur(); const g = await geocode(q); if (!g) { toast('Place not found'); return; } teleport(g.lat, g.lng, q); }
@@ -517,7 +539,7 @@ $('tokGo').onclick = () => { const v = $('tokIn').value.trim(); if (!/^MLY\|/.te
 { const s = store.get('sd_token'); if (s) { $('tokIn').value = s; begin(s); } }
 { const sm = store.get('sd_min'); if (sm === '1' || (sm === null && MOBILE)) { document.body.classList.add('min'); $('minBtn').textContent = '+'; } }
 document.addEventListener('visibilitychange', () => { if (document.hidden) stopAll(); });
-setTravel(travel); setLevel(level); ui(); updPre();
+setTravel(travel); setLevel(level); ui(); updPre(); refreshOffline();
 window.__sd = { ai: () => ai && ai.debug ? ai.debug() : null, extending: () => !!extending };   // diagnostics
 $('r3dBtn').classList.toggle('on', render3d); $('r3dBtn').textContent = render3d ? '3D' : 'Glide';
 if (!NATIVE && 'serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('./sw.js').catch(() => {});

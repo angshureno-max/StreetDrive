@@ -67,6 +67,7 @@
     <button id="r3dBtn" class="on" title="AI Drive renderer: 3D world or 2.5D glide">3D</button>
     <button id="panoBtn" class="on" title="Prefer 360° imagery">360°</button>
     <button id="preBtn" class="on" title="Preload 500 m">500 m</button>
+    <button id="offBtn" title="Offline storage of 3D photos">Offline</button>
     <button id="mapBtn" title="Minimap">Map</button>
   </div>
 </div>
@@ -78,6 +79,15 @@
   <button id="rPlan" class="on">Plan route</button>
   <div id="rInfo"></div>
   <div class="row"><button id="rAi" disabled>Drive (AI)</button><button id="rClassic" disabled>Drive (classic)</button></div>
+</div>
+
+<div id="offPanel" class="hud hide">
+  <div class="rp-h"><b>Offline 3D storage</b><button id="offClose" class="ico">×</button></div>
+  <label class="chk"><input type="checkbox" id="offOn"> Save processed 3D photos permanently on this device</label>
+  <div class="row"><span>Storage limit</span><select id="offLim"><option value="500">500 MB</option><option value="1024">1 GB</option><option value="2048">2 GB</option><option value="5120">5 GB</option></select></div>
+  <div id="offUse">—</div>
+  <button id="offClear">Delete saved photos</button>
+  <div class="note">AI Drive reuses saved photos instantly (no download, no AI work) and can drive saved streets with no internet. Oldest-used photos are removed first when the limit is reached. Explore mode always needs internet.</div>
 </div>
 
 <div id="gauge" class="hud">

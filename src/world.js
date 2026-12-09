@@ -5,6 +5,8 @@
 import * as THREE from 'three';
 import { hav, toFrame } from './geo.js';
 import { TRAVEL } from './travel.js';
+import { makeProject, viewsFor, viewToCam, camToView, renderView, median3, sampleDisp } from './views.js';
+import { offline } from './store.js';
 
 const D2R = Math.PI / 180, MAX_RANGE = 150;
 const sd = (a, b) => ((a - b) % 360 + 540) % 360 - 180;
@@ -25,7 +27,7 @@ function rotFromHeading(h) {                // fallback when a photo has no SfM 
 const camToWorld = (R, v) => [R[0] * v[0] + R[3] * v[1] + R[6] * v[2], R[1] * v[0] + R[4] * v[1] + R[7] * v[2], R[2] * v[0] + R[5] * v[1] + R[8] * v[2]];
 
 // unit ray in camera coords (x right, y down, z forward) for normalised image coords u,v ∈ [0,1]
-function makeRay(f, aspect) {
+export function makeRay(f, aspect) {
   const type = f.camType, cp = f.cp || [];
   if (type === 'spherical' || type === 'equirectangular') {
     return (u, v) => { const lng = (u - 0.5) * 2 * Math.PI, lat = (0.5 - v) * Math.PI;
@@ -36,11 +38,11 @@ function makeRay(f, aspect) {
   if (type === 'fisheye') {
     return (u, v) => { const x = (u - 0.5) * wN / focal, y = (v - 0.5) * hN / focal, td = Math.hypot(x, y);
       if (td < 1e-6) return [0, 0, 1];
-      let th = td; for (let i = 0; i < 3; i++) th = td / (1 + k1 * th * th + k2 * th ** 4);
+      let th = td; for (let i = 0; i < 8; i++) th = td / (1 + k1 * th * th + k2 * th ** 4);
       const s = Math.sin(th) / td; return [x * s, y * s, Math.cos(th)]; };
   }
   return (u, v) => { const xd = (u - 0.5) * wN / focal, yd = (v - 0.5) * hN / focal, rd = Math.hypot(xd, yd);
-    let r = rd; for (let i = 0; i < 3; i++) r = rd / (1 + k1 * r * r + k2 * r ** 4);
+    let r = rd; for (let i = 0; i < 8; i++) r = rd / (1 + k1 * r * r + k2 * r ** 4);
     const k = rd > 1e-6 ? r / rd : 1, x = xd * k, y = yd * k, n = Math.hypot(x, y, 1); return [x / n, y / n, 1 / n]; };
 }
 
@@ -119,10 +121,14 @@ export class World3D {
 
   async _ensureMeta(from, to) {
     const need = [];
-    for (let i = from; i < Math.min(this.track.length, to); i++) { const f = this.track[i]; if (!f.bad && (f.lat === undefined || !f.url || f.rot === undefined)) need.push(f.id); }
+    for (let i = from; i < Math.min(this.track.length, to); i++) { const f = this.track[i]; if (!f.bad && (f.lat === undefined || (!f.url && !f.offline) || f.rot === undefined)) need.push(f.id); }
     if (!need.length) return;
-    const recs = await this.mly.imagesById(need);
-    const byId = new Map(recs.map(r => [r.id, toFrame(r)]));
+    let byId;
+    try { const recs = await this.mly.imagesById(need); byId = new Map(recs.map(r => [r.id, toFrame(r)])); }
+    catch (e) {   // offline: use positions/poses saved with the photos
+      const metas = await offline.metaFor(need); if (!metas.length) throw e;
+      byId = new Map(metas.map(m => [m.id, { ...m, offline: true }]));
+    }
     for (let i = from; i < Math.min(this.track.length, to); i++) {
       if (!need.includes(this.track[i].id)) continue;
       const f = byId.get(this.track[i].id);
@@ -191,24 +197,34 @@ export class World3D {
 
   /* ---------- data cache: download + depth (no GPU) ---------- */
   async _fetchData(i) {
-    const f = this.track[i]; if (!f || !f.url) return;
+    const f = this.track[i]; if (!f) return;
     this.dataInflight.add(i);
     try {
+      // 1) permanent storage: already processed on this device → no download, no AI
+      const saved = offline.enabled ? await offline.get(f.id) : null;
+      if (saved && saved.views.length) { if (this.track[i] === f) this.data.set(i, { blob: saved.blob, aspect: saved.aspect, views: saved.views, disk: true }); this.fromDisk = (this.fromDisk || 0) + 1; return; }
+      if (!f.url) throw new Error('no url');
+      // 2) download
       const ctl = new AbortController(), tmo = setTimeout(() => ctl.abort(), 12000);   // a stuck download must not block the cache
       const blob = await (await fetch(f.url, { signal: ctl.signal })).blob(); clearTimeout(tmo);
       const bmp = await createImageBitmap(blob);
       const pano = f.camType === 'spherical' || f.camType === 'equirectangular';
       const aspect = bmp.width / bmp.height;
-      let disp = null, dw = 0, dh = 0;
+      // 3) AI depth on undistorted virtual views (4 for 360°, 1 for normal/fisheye photos)
+      const views = [];
       if (this.aiOn) {
-        dw = pano ? 640 : 384; dh = Math.round(dw / aspect);
-        const dc = document.createElement('canvas'); dc.width = dw; dc.height = dh;
-        const dg = dc.getContext('2d'); dg.drawImage(bmp, 0, 0, dw, dh);
-        bmp.close && bmp.close();
-        const r = await this._depth(dg.getImageData(0, 0, dw, dh));
-        if (r) { disp = new Uint8Array(r.buf); dw = r.w; dh = r.h; }
-      } else { bmp.close && bmp.close(); }
-      if (this.track[i] === f) this.data.set(i, { blob, disp, dw, dh, aspect });
+        const sw = Math.min(pano ? 1536 : 1024, bmp.width), sh = Math.round(sw / aspect);
+        const sc = document.createElement('canvas'); sc.width = sw; sc.height = sh;
+        const sg = sc.getContext('2d', { willReadFrequently: true }); sg.drawImage(bmp, 0, 0, sw, sh);
+        const src = sg.getImageData(0, 0, sw, sh), project = makeProject(f, aspect);
+        for (const v of viewsFor(f, aspect, this.mobile ? 320 : 384)) {
+          const r = await this._depth(renderView(src, v, project, pano));
+          if (r) views.push({ ...v, disp: median3(new Uint8Array(r.buf), r.w, r.h), dw: r.w, dh: r.h });
+        }
+      }
+      bmp.close && bmp.close();
+      if (this.track[i] === f) this.data.set(i, { blob, aspect, views });
+      if (views.length) offline.put(f.id, { id: f.id, lat: f.lat, lng: f.lng, compass: f.compass, pano: f.pano, seq: f.seq, t: f.t, rot: f.rot, cp: f.cp, camType: f.camType }, blob, aspect, views);
     } catch (e) { f.bad = true; if (this.next === i) this.next = -1; }
     finally { this.dataInflight.delete(i); this._pump(); }
   }
@@ -225,41 +241,51 @@ export class World3D {
       c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height); bmp.close && bmp.close();
       const aspect = c.width / c.height;
 
-      // depth comes from the data cache (computed ahead of time)
-      const { disp, dw, dh } = d;
-
+      const views = d.views || [];
       const R = rotMat(f.rot) || rotFromHeading(f.compass || 0);
       const C = this._enu(f), H = this._camH(f), ray = makeRay(f, aspect);
-      const dAt = (u, v) => disp[Math.min(dh - 1, Math.floor(v * dh)) * dw + Math.min(dw - 1, Math.floor(u * dw))] / 255;
 
-      // metric scale: road pixels must lie on the ground plane H metres below the camera.
-      // Depth Anything gives affine inverse depth → fit 1/range = a·disp + b on ground samples.
-      let a = 0.35, b = 1 / 60;
-      if (disp) {
-        const S = [];
-        const u0 = pano ? 0 : 0.2, u1 = pano ? 1 : 0.8, v0 = pano ? 0.6 : 0.62, v1 = pano ? 0.8 : 0.97;
-        for (let vi = 0; vi < 14; vi++) for (let ui = 0; ui < (pano ? 48 : 16); ui++) {
-          const u = u0 + (u1 - u0) * (ui + 0.5) / (pano ? 48 : 16), v = v0 + (v1 - v0) * (vi + 0.5) / 14;
-          const rc = ray(u, v), rw = camToWorld(R, rc); if (rw[2] > -0.08) continue;
-          const lam = H / -rw[2]; if (lam > 40) continue;
-          S.push([dAt(u, v), pano ? 1 / lam : 1 / (lam * rc[2])]);   // pinhole: model gives inverse depth along the optical axis
+      // metric scale per view: road pixels must lie on the ground plane H m below the camera.
+      // Depth Anything gives affine inverse depth → fit 1/Z = a·disp + b separately for each view.
+      const fit = v => {
+        const tx = Math.tan(v.hf * D2R / 2), ty = Math.tan(v.vf * D2R / 2), S = [];
+        for (let j = 0; j < 16; j++) for (let k = 0; k < 24; k++) {
+          const px = (k + 0.5) / 24, py = 0.55 + 0.45 * (j + 0.5) / 16;
+          const xv = (px - 0.5) * 2 * tx, yv = (py - 0.5) * 2 * ty, n = Math.hypot(xv, yv, 1);
+          const rc = viewToCam(v, xv / n, yv / n, 1 / n), rw = camToWorld(R, rc); if (rw[2] > -0.08) continue;
+          const lam = H / -rw[2]; if (lam > 40 || lam < 2.2) continue;
+          S.push([sampleDisp(v, px, py), 1 / (lam / n)]);
         }
-        let pts = S;
+        let pts = S, best = null;
         for (let it = 0; it < 3 && pts.length >= 12; it++) {
-          let sx = 0, sy = 0, sxx = 0, sxy = 0; const n = pts.length;
+          let sx = 0, sy = 0, sxx = 0, sxy = 0; const m = pts.length;
           for (const [x, y] of pts) { sx += x; sy += y; sxx += x * x; sxy += x * y; }
-          const den = n * sxx - sx * sx; if (Math.abs(den) < 1e-9) break;
-          const A = (n * sxy - sx * sy) / den, B = (sy - A * sx) / n;
-          if (!(A > 0.02)) break;
-          a = A; b = Math.max(1 / 400, B);
-          const res = pts.map(([x, y]) => Math.abs(a * x + b - y)), med = [...res].sort((p, q) => p - q)[res.length >> 1];
+          const den = m * sxx - sx * sx; if (Math.abs(den) < 1e-9) break;
+          const A = (m * sxy - sx * sy) / den, B = (sy - A * sx) / m; if (!(A > 0.02)) break;
+          best = { a: A, b: Math.max(-0.5 * A, B) };      // the model's offset can be negative — don't clamp it to positive
+          const res = pts.map(([x, y]) => Math.abs(best.a * x + best.b - y)), med = [...res].sort((p, q) => p - q)[res.length >> 1];
           pts = pts.filter((_, k) => res[k] <= 2.5 * med + 1e-4);
         }
-      }
+        return best;
+      };
+      let fits = views.map(fit);
+      const good = fits.filter(Boolean);
+      const fallback = good.length ? { a: good.map(g => g.a).sort((p, q) => p - q)[good.length >> 1], b: good.map(g => g.b).sort((p, q) => p - q)[good.length >> 1] } : (this.lastAB || { a: 0.35, b: 1 / 60 });
+      fits = fits.map(g => g || fallback); this.lastAB = fallback;
+      const vt = views.map(v => [Math.tan(v.hf * D2R / 2), Math.tan(v.vf * D2R / 2)]);
+      // range along a camera ray: blend every view that sees it, favouring view centres
       const rangeAt = (u, v, rc, rw) => {
-        if (!disp) { if (rw[2] < -0.05) return Math.min(MAX_RANGE, H / -rw[2]); return 35; }   // flat ground + backdrop
-        const z = 1 / Math.max(1 / MAX_RANGE, a * dAt(u, v) + b);
-        return Math.min(MAX_RANGE, pano ? z : z / Math.max(0.2, rc[2]));
+        let sw = 0, si = 0;
+        for (let k = 0; k < views.length; k++) {
+          const w0 = camToView(views[k], rc[0], rc[1], rc[2]); if (w0[2] <= 0.05) continue;
+          const px = (w0[0] / w0[2]) / (2 * vt[k][0]) + 0.5, py = (w0[1] / w0[2]) / (2 * vt[k][1]) + 0.5;
+          if (px < 0 || px > 1 || py < 0 || py > 1) continue;
+          const invZ = Math.max(1 / MAX_RANGE, fits[k].a * sampleDisp(views[k], px, py) + fits[k].b);
+          const w = w0[2] ** 4 * Math.min(1, Math.min(px, 1 - px, py, 1 - py) * 6) + 1e-6;
+          sw += w; si += w * invZ * w0[2];                     // 1/range = (1/Z)·cos
+        }
+        if (sw > 1e-5) return Math.min(MAX_RANGE, 1 / (si / sw));
+        return rw[2] < -0.05 ? Math.min(MAX_RANGE, H / -rw[2]) : MAX_RANGE * 0.8;   // nadir → road, zenith → sky
       };
 
       // grid → world positions
@@ -295,7 +321,7 @@ export class World3D {
       const mesh = new THREE.Mesh(geo, mat); mesh.frustumCulled = false;
       this.scene.add(mesh);
       const fwd = camToWorld(R, [0, 0, 1]);
-      this.frames.set(i, { i, f, mesh, mat, tex, C, pano, head: (Math.atan2(fwd[0], fwd[1]) / D2R + 360) % 360, depth: !!disp });
+      this.frames.set(i, { i, f, mesh, mat, tex, C, pano, head: (Math.atan2(fwd[0], fwd[1]) / D2R + 360) % 360, depth: views.length > 0 });
     } catch (e) { this.track[i].bad = true; if (this.next === i) this.next = -1; }
     finally { this.inflight.delete(i); }
   }
@@ -384,7 +410,7 @@ export class World3D {
   debug() {
     return { cur: this.cur, next: this.next, t: +this.t.toFixed(2), track: this.track.length, plan: this._plan().length, spacing: this._spacing(),
       data: this.data.size, dataInflight: [...this.dataInflight], meshes: this.frames.size, building: [...this.inflight], depthQueue: this.depthWait.size,
-      cachedM: Math.round(this.cachedM), msEma: Math.round(this.msEma || 0), timeouts: this.timeouts || 0, askedMore: this._askedMore, pumping: !!this._pumping };
+      cachedM: Math.round(this.cachedM), fromDisk: this.fromDisk || 0, msEma: Math.round(this.msEma || 0), timeouts: this.timeouts || 0, askedMore: this._askedMore, pumping: !!this._pumping };
   }
   pause() { this.running = false; this.playing = false; }
   resume() { if (!this.running) { this.running = true; this._last = performance.now(); requestAnimationFrame(t => this._loop(t)); } }

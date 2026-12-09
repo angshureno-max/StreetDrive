@@ -1,5 +1,6 @@
 // Geometry + free web APIs (Mapillary Graph, Nominatim, OSRM)
 import { captureClass as captureClassOf } from './travel.js';
+import { offline } from './store.js';
 export const R2D = 180 / Math.PI, D2R = Math.PI / 180;
 
 export function hav(a, b) {
@@ -53,8 +54,12 @@ export class Mly {
     }
     return j || {};
   }
-  imagesInBbox(bbox, fields = 'id,geometry,is_pano,sequence', limit = 2000, extra = {}) {
-    return this.get('images', { fields, bbox: bbox.map(v => v.toFixed(6)).join(','), limit, ...extra }).then(j => j.data || []);
+  async imagesInBbox(bbox, fields = 'id,geometry,is_pano,sequence', limit = 2000, extra = {}) {
+    try { return (await this.get('images', { fields, bbox: bbox.map(v => v.toFixed(6)).join(','), limit, ...extra })).data || []; }
+    catch (e) {   // no network: drive on photos saved on this device
+      if (e.net) { const saved = await offline.inBbox(bbox); if (saved.length) return saved; }
+      throw e;
+    }
   }
   async imagesById(ids, fields = FRAME_FIELDS) {
     const out = [];
