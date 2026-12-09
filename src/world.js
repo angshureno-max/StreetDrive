@@ -310,7 +310,19 @@ export class World3D {
       // triangles, skipping "rubber sheets" across depth edges and the camera-car at the nadir
       const idx = [];
       // skip depth edges, and anything within 2 m of the lens (the capture rider/vehicle)
-      const ok = (q) => { let mn = 1e9, mx = 0; for (const k of q) { mn = Math.min(mn, rng[k]); mx = Math.max(mx, rng[k]); } return mn > 2.0 && mx / mn < (mx > 60 ? 1.6 : 1.25); };
+      // keep a triangle unless it's a stretched "rubber sheet": edge-on to the camera ray and not road-like
+      const ok = (q) => {
+        let mn = 1e9, mx = 0; for (const k of q) { mn = Math.min(mn, rng[k]); mx = Math.max(mx, rng[k]); }
+        if (mn <= 2.0) return false;
+        const [i0, i1, i2] = q, ax = pos[i1 * 3] - pos[i0 * 3], ay = pos[i1 * 3 + 1] - pos[i0 * 3 + 1], az = pos[i1 * 3 + 2] - pos[i0 * 3 + 2];
+        const bx = pos[i2 * 3] - pos[i0 * 3], by = pos[i2 * 3 + 1] - pos[i0 * 3 + 1], bz = pos[i2 * 3 + 2] - pos[i0 * 3 + 2];
+        let nx = ay * bz - az * by, ny = az * bx - ax * bz, nz = ax * by - ay * bx; const nl = Math.hypot(nx, ny, nz) || 1; nx /= nl; ny /= nl; nz /= nl;
+        if (Math.abs(nz) > 0.85 && mx / mn < 3) return true;                 // road / ground: always keep (no holes)
+        const cx = (pos[i0 * 3] + pos[i1 * 3] + pos[i2 * 3]) / 3 - C[0], cy = (pos[i0 * 3 + 1] + pos[i1 * 3 + 1] + pos[i2 * 3 + 1]) / 3 - C[1], cz = (pos[i0 * 3 + 2] + pos[i1 * 3 + 2] + pos[i2 * 3 + 2]) / 3 - C[2];
+        const cl = Math.hypot(cx, cy, cz) || 1, facing = Math.abs((nx * cx + ny * cy + nz * cz) / cl);
+        if (facing < 0.12) return false;                                      // edge-on → stretched across a depth jump
+        return mx / mn < (mx > 60 ? 1.8 : 1.45);
+      };
       for (let y = 0; y < GY; y++) {
         if (pano && y / GY > 0.76) continue;          // 360° nadir = the camera carrier; neighbouring photos cover that road
         for (let x = 0; x < GX; x++) {
