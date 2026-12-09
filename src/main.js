@@ -202,10 +202,19 @@ function pump() {
 
 /* ================= AI DRIVE ================= */
 let aiHops = 0;
-async function continueAI() {
-  const f = ai.current; if (!f || f.lat === undefined) return false;
-  let head = f.compass || 0;
-  if (trail.length >= 3) { const a = trail[trail.length - 3], b = trail[trail.length - 1]; if (hav({ lat: a[0], lng: a[1] }, { lat: b[0], lng: b[1] }) > 2) head = brg({ lat: a[0], lng: a[1] }, { lat: b[0], lng: b[1] }); }
+async function continueAI(fromEnd) {
+  // fromEnd: extend from the far end of the current track (used by the 200 m look-ahead cache)
+  let f = ai.current, head = null;
+  if (fromEnd) {
+    const known = ai.track.filter(x => x.lat !== undefined && !x.bad);
+    f = known[known.length - 1];
+    for (let k = known.length - 2; k >= 0 && head === null; k--) if (hav(known[k], f) > 4) head = brg(known[k], f);
+  }
+  if (!f || f.lat === undefined) return false;
+  if (head === null) {
+    head = f.compass || 0;
+    if (trail.length >= 3) { const a = trail[trail.length - 3], b = trail[trail.length - 1]; if (hav({ lat: a[0], lng: a[1] }, { lat: b[0], lng: b[1] }) > 2) head = brg({ lat: a[0], lng: a[1] }, { lat: b[0], lng: b[1] }); }
+  }
   const h = head * Math.PI / 180, k = Math.cos(f.lat * Math.PI / 180);
   const ahead = { lat: f.lat + Math.cos(h) * 25 / 110574, lng: f.lng + Math.sin(h) * 25 / (111320 * k) };
   const data = await mly.imagesInBbox(bboxAround(ahead, 35), 'id,geometry,computed_compass_angle,is_pano,sequence', 300);
@@ -231,7 +240,7 @@ async function continueAI() {
     useFwd = score(pf) <= score(pr);
   }
   ai.append((useFwd ? fwdIds : revIds).map(id => ({ id })));
-  toast('Continuing on the next recorded stretch', 1800);
+  if (!fromEnd) toast('Continuing on the next recorded stretch', 1800);
   return true;
 }
 
@@ -242,6 +251,7 @@ function ensureAI() {
   ai = new Renderer({
     canvas: $(render3d ? 'worldCanvas' : 'glideCanvas'), msg: $('glideMsg'), mly, mobile: MOBILE,
     onFrame: (f, info) => { setKind(f.pano); onPosition(f, info); aiHops = 0; },
+    onNeedMore: () => (ai && ai.dirLabel !== 'route') ? continueAI(true) : false,
     onStatus: (s, on) => { const el = $('ai'); el.textContent = s; el.classList.toggle('on', on); },
     onEnd: async () => {
       // end of this recording: hop onto the next one heading the same way and keep going

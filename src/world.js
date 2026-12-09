@@ -45,9 +45,11 @@ function makeRay(f, aspect) {
 }
 
 export class World3D {
-  constructor({ canvas, msg, mly, onFrame, onStatus, onEnd, mobile }) {
-    Object.assign(this, { canvas, msgEl: msg, mly, onFrame, onStatus, onEnd, mobile });
-    this.ahead = mobile ? 4 : 6;
+  constructor({ canvas, msg, mly, onFrame, onStatus, onEnd, onNeedMore, mobile }) {
+    Object.assign(this, { canvas, msgEl: msg, mly, onFrame, onStatus, onEnd, onNeedMore, mobile });
+    this.ahead = mobile ? 4 : 6;            // photos built as 3D meshes on the GPU
+    this.cacheM = 200;                       // metres of road kept downloaded + depth-processed ahead
+    this.data = new Map(); this.dataInflight = new Set(); this.cachedM = 0; this._askedMore = false;
     this.track = []; this.cur = 0; this.next = -1; this.t = 0;
     this.playing = false; this.speed = 30; this.dirLabel = '';
     this.yaw = 0; this.pitch = 0; this.aiOn = true; this.travel = TRAVEL.car;
@@ -84,10 +86,11 @@ export class World3D {
     else if (m.type === 'failed') { this.backend = 'off'; this.aiOn = false; st('3D world · AI unavailable (flat model)', false); for (const r of this.depthWait.values()) r(null); this.depthWait.clear(); }
     else if (m.type === 'depth') {
       const r = this.depthWait.get(m.id); this.depthWait.delete(m.id);
-      if (m.ok) { this.lastMs = m.ms; st(`3D world · ${this.backend.replace('/', ' · ')} · ${Math.round(m.ms)} ms/frame`, true); }
+      if (m.ok) { this.lastMs = m.ms; this._status(); }
       r && r(m.ok ? m : null);
     }
   }
+  _status() { this.onStatus && this.onStatus(`3D world · ${this.backend.replace('/', ' · ')} · ${Math.round(this.lastMs)} ms · cache ${Math.min(this.cacheM, Math.round(this.cachedM))}/${this.cacheM} m`, true); }
   _depth(img) {
     if (!this.aiOn) return Promise.resolve(null);
     const id = ++this.reqId;
@@ -100,7 +103,7 @@ export class World3D {
 
   /* ---------- tracks (same interface as the 2.5D glide) ---------- */
   setTrack(track, label) {
-    this.stop(); this._clearFrames();
+    this.stop(); this._clearFrames(); this.data.clear(); this.cachedM = 0;
     this.track = track; this.cur = 0; this.next = -1; this.t = 0; this.dirLabel = label || '';
     this.yaw = 0; this.pitch = 0; this.hView = null; this.origin = null;
     this._pump();
@@ -136,52 +139,91 @@ export class World3D {
     const mps = this.speed / 3.6, aiS = this.aiOn ? Math.max(0.15, (this.lastMs || 400) / 1000) : 0.15;
     return Math.max(4, Math.min(35, mps * aiS * 1.5));
   }
-  _plan() {
-    const out = []; let j = this.cur; const sp = this._spacing();
-    while (out.length < this.ahead) {
+  _plan() {   // photos to show next, spaced by distance, out to cacheM metres ahead
+    const out = []; let j = this.cur, run = 0; const sp = this._spacing();
+    while (run < this.cacheM && out.length < 48) {
       const a = this.track[j]; let k = j + 1;
       while (k < this.track.length && (this.track[k].bad || (this.track[k].lat !== undefined && hav(a, this.track[k]) < sp))) k++;
       if (k >= this.track.length || this.track[k].lat === undefined) break;
-      out.push(k); j = k;
+      run += hav(this.track[j], this.track[k]); out.push(k); j = k;
     }
     return out;
   }
   async _pump() {
-    if (this._pumping) return; this._pumping = true;
+    if (this._pumping) { this._again = true; return; }
+    this._pumping = true;
     try {
-      await this._ensureMeta(this.cur, this.cur + 60);
-      const want = [this.cur, ...this._plan()];
-      if (!(this.t > 0.3 && this.frames.has(this.next))) this.next = want[1] ?? -1;
-      if (this.next >= 0 && !want.includes(this.next)) want.push(this.next);
-      // keep two frames behind us for continuity
+      await this._ensureMeta(this.cur, this.cur + 140);
+      const plan = this._plan();
+      const want3d = [this.cur, ...plan.slice(0, this.ahead)];
+      if (!(this.t > 0.3 && this.frames.has(this.next))) this.next = plan[0] ?? -1;
+      if (this.next >= 0 && !want3d.includes(this.next)) want3d.push(this.next);
+      const inPlan = new Set([this.cur, ...plan]);
+      // 1) data cache: download + AI depth for everything within cacheM, nearest first
+      for (const i of [this.cur, ...plan]) {
+        if (this.dataInflight.size >= 3) break;
+        if (!this.data.has(i) && !this.dataInflight.has(i)) this._fetchData(i);
+      }
+      // 2) GPU meshes for the nearest few, built from cached data
+      for (const i of want3d) if (!this.frames.has(i) && !this.inflight.has(i) && this.data.has(i)) this._build(i);
       const behind = [...this.frames.keys()].filter(i => i < this.cur).sort((a, b) => b - a).slice(0, 2);
-      for (const i of want) if (!this.frames.has(i) && !this.inflight.has(i)) this._load(i);
-      for (const [i, fr] of this.frames) if (!want.includes(i) && !behind.includes(i)) { this._dispose(fr); this.frames.delete(i); }
+      for (const [i, fr] of this.frames) if (!want3d.includes(i) && !behind.includes(i)) { this._dispose(fr); this.frames.delete(i); }
+      for (const i of [...this.data.keys()]) if (i < this.cur - 3 || (i > this.cur && !inPlan.has(i))) this.data.delete(i);
+      // how far ahead is ready
+      let m = 0, j = this.cur;
+      for (const i of plan) { if (!this.data.has(i)) break; m += hav(this.track[j], this.track[i]); j = i; }
+      this.cachedM = m; if (this.backend !== 'loading') this._status();
+      // running out of road within the cache radius → ask for the next recorded stretch early
+      let planM = 0; j = this.cur; for (const i of plan) { planM += hav(this.track[j], this.track[i]); j = i; }
+      const last = plan.length ? plan[plan.length - 1] : this.cur;
+      if (planM < this.cacheM && last >= this.track.length - 3 && !this._askedMore && this.onNeedMore) {
+        this._askedMore = true;
+        Promise.resolve(this.onNeedMore()).catch(() => {}).finally(() => setTimeout(() => { this._askedMore = false; }, 6000));
+      }
     } catch (e) { this.onStatus && this.onStatus('3D world: ' + e.message, false); }
-    finally { this._pumping = false; }
+    finally {
+      this._pumping = false;
+      if (this._again) { this._again = false; setTimeout(() => this._pump(), 0); }
+    }
+  }
+
+  /* ---------- data cache: download + depth (no GPU) ---------- */
+  async _fetchData(i) {
+    const f = this.track[i]; if (!f || !f.url) return;
+    this.dataInflight.add(i);
+    try {
+      const blob = await (await fetch(f.url)).blob();
+      const bmp = await createImageBitmap(blob);
+      const pano = f.camType === 'spherical' || f.camType === 'equirectangular';
+      const aspect = bmp.width / bmp.height;
+      let disp = null, dw = 0, dh = 0;
+      if (this.aiOn) {
+        dw = pano ? 640 : 384; dh = Math.round(dw / aspect);
+        const dc = document.createElement('canvas'); dc.width = dw; dc.height = dh;
+        const dg = dc.getContext('2d'); dg.drawImage(bmp, 0, 0, dw, dh);
+        bmp.close && bmp.close();
+        const r = await this._depth(dg.getImageData(0, 0, dw, dh));
+        if (r) { disp = new Uint8Array(r.buf); dw = r.w; dh = r.h; }
+      } else { bmp.close && bmp.close(); }
+      if (this.track[i] === f) this.data.set(i, { blob, disp, dw, dh, aspect });
+    } catch (e) { f.bad = true; if (this.next === i) this.next = -1; }
+    finally { this.dataInflight.delete(i); this._pump(); }
   }
 
   /* ---------- build one photo's world-space mesh ---------- */
-  async _load(i) {
-    const f = this.track[i]; if (!f || !f.url) return;
+  async _build(i) {
+    const f = this.track[i], d = this.data.get(i); if (!f || !d) return;
     this.inflight.add(i);
     try {
-      const bmp = await createImageBitmap(await (await fetch(f.url)).blob());
+      const bmp = await createImageBitmap(d.blob);
       const pano = f.camType === 'spherical' || f.camType === 'equirectangular';
       const c = document.createElement('canvas'); const maxW = pano ? 2048 : 1280, s = Math.min(1, maxW / bmp.width);
       c.width = Math.round(bmp.width * s); c.height = Math.round(bmp.height * s);
       c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height); bmp.close && bmp.close();
       const aspect = c.width / c.height;
 
-      // depth (relative inverse depth, 0..255, near = bright)
-      let disp = null, dw = 0, dh = 0;
-      if (this.aiOn) {
-        dw = pano ? 640 : 384; dh = Math.round(dw / aspect);
-        const dc = document.createElement('canvas'); dc.width = dw; dc.height = dh;
-        const dg = dc.getContext('2d'); dg.drawImage(c, 0, 0, dw, dh);
-        const r = await this._depth(dg.getImageData(0, 0, dw, dh));
-        if (r) { disp = new Uint8Array(r.buf); dw = r.w; dh = r.h; }
-      }
+      // depth comes from the data cache (computed ahead of time)
+      const { disp, dw, dh } = d;
 
       const R = rotMat(f.rot) || rotFromHeading(f.compass || 0);
       const C = this._enu(f), H = this._camH(f), ray = makeRay(f, aspect);
@@ -290,12 +332,12 @@ export class World3D {
         this.t += dt * (this.speed / 3.6) / dist; this._dist = dist; this._dur = dist / Math.max(0.3, this.speed / 3.6);
       } else {
         waiting = true; this.t = Math.min(0.5, this.t + dt * 0.05);
-        if (this.next < 0 && !this.inflight.size && !this._pumping) {
+        if (this.next < 0 && !this.inflight.size && !this.dataInflight.size && !this._pumping) {
           if (!this._plan().length && this.cur >= this.track.length - 2) { this.playing = false; this.onEnd && this.onEnd(); } else this._pump();
         }
       }
       if (this.t >= 1 && B) { this.t -= 1; this.cur = this.next; this.next = -1; this.onFrame && this.onFrame(B.f, { dist: this._dist, dur: this._dur }); this._pump(); }
-    } else if (!A) { waiting = true; if (!this.inflight.size && !this._pumping) this._pump(); }
+    } else if (!A) { waiting = true; if (!this.inflight.size && !this.dataInflight.size && !this._pumping) this._pump(); }
     this._msg(waiting && this.playing ? 'Building 3D…' : (!A ? 'Loading imagery…' : ''));
 
     if (A) {
