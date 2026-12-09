@@ -68,3 +68,23 @@ body.ai #back,body.ai #fwd,body.ai #preBtn{display:none}
 }
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
 @media(max-width:600px){#searchRow{flex-wrap:wrap}#q{flex:1 1 100%}#searchRow button{flex:1}}
+
+/* travel overlays */
+#cockpit{position:absolute;inset:0;pointer-events:none;z-index:5}
+#cockpit .ov{position:absolute;left:0;width:100%;display:none}
+#cockpit .car:not(.pillars){bottom:0;height:22%}
+#cockpit .pillars{top:0;height:100%}
+#cockpit .bike{bottom:0;height:26%}
+body.t-car #cockpit .car{display:block}
+body.t-bike #cockpit .bike{display:block}
+body.t-walk #cockpit{box-shadow:inset 0 0 120px rgba(0,0,0,.35)}
+body.t-car #bar,body.t-car #gauge,body.t-car #map{border-color:rgba(255,106,26,.25)}
+#travelSeg button.on{background:var(--tc,var(--acc));border-color:var(--tc,var(--acc))}
+#capt{display:inline-block;margin-left:6px;font-size:11px;padding:1px 7px;border-radius:20px;background:#2a3038;color:var(--dim)}
+#capt.match{background:#1d3a28;color:#9ff0c0}
+@media(max-width:600px){.seg button{padding:6px 8px;font-size:13px}#top .row:first-child{gap:4px}}
+body.min #travelSeg{display:flex!important}
+#cockpit .bike{bottom:calc(56px + var(--sb));height:auto;width:150%;left:-25%;aspect-ratio:1000/300}
+@media(min-width:900px){#cockpit .bike{width:70%;left:15%;bottom:60px}}
+@media(max-width:899px){#cockpit .car:not(.pillars){height:30%}}
+#map .leaflet-control-attribution{font-size:8px;line-height:1.2;padding:0 3px;background:rgba(255,255,255,.6)}

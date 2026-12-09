@@ -7,6 +7,7 @@ import { Capacitor } from '@capacitor/core';
 import { KeepAwake } from '@capacitor-community/keep-awake';
 import { Mly, hav, brg, bboxAround, geocode, route, matchRoute } from './geo.js';
 import { AIDrive } from './glide.js';
+import { TRAVEL, captureClass, CAPTURE_LABEL } from './travel.js';
 
 const $ = id => document.getElementById(id);
 const store = { get: k => { try { return localStorage.getItem(k); } catch (e) { return null; } }, set: (k, v) => { try { localStorage.setItem(k, v); } catch (e) {} } };
@@ -27,22 +28,28 @@ let auto = false, dirFwd = true, level = 4, busy = false;
 let prefPano = store.get('sd_pano') !== '0';
 let planned = null;            // { track, coverage, dist }
 let classicTimer = null;
+let travel = TRAVEL[store.get('sd_travel')] ? store.get('sd_travel') : 'car';
+const T = () => TRAVEL[travel];
+let prevCap = null;   // last frame seen, for capture-speed estimate
 
 /* ---------------- UI helpers ---------------- */
 let toastT;
 function toast(msg, ms = 2400) { const t = $('toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('show'), ms); }
 function setAwake(on) { if (!NATIVE) return; (on ? KeepAwake.keepAwake() : KeepAwake.allowSleep()).catch(() => {}); }
-const aiKmh = () => [10, 15, 20, 30, 40, 50, 60, 80, 100, 130][level - 1];
-const speedVal = () => 0.08 + (level - 1) / 9 * 0.8;
+const aiKmh = () => T().speeds[level - 1];
+const speedVal = () => { const [a, b] = T().play; return a + (level - 1) / 9 * (b - a); };
 function setLevel(l) {
   level = Math.max(1, Math.min(10, l)); $('spd').value = level;
-  $('lvl').textContent = mode === 'ai' ? aiKmh() + '' : level + '/10';
+  $('lvl').textContent = aiKmh() + ' km/h';
   if (ps) ps.setSpeed(speedVal()); if (ai) ai.setSpeed(aiKmh());
 }
 
 /* ---------------- Minimap ---------------- */
 const map = L.map('map', { zoomControl: false, attributionControl: false }).setView([20, 0], 2);
-L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19 }).addTo(map);
+let tiles = null;
+function setTiles() { if (tiles) map.removeLayer(tiles); const t = T().tiles; tiles = L.tileLayer(t.url, { maxZoom: 19, subdomains: 'abc', attribution: t.attr }).addTo(map); }
+L.control.attribution({ prefix: false, position: 'bottomleft' }).addTo(map);
+setTiles();
 const me = L.marker([0, 0], { icon: L.divIcon({ className: 'arrow', html: '<div></div>', iconSize: [22, 22] }) });
 const path = L.polyline([], { color: '#ff6a1a', weight: 3, opacity: .8 }).addTo(map);
 const routeLine = L.polyline([], { color: '#2fd27a', weight: 4, opacity: .7 }).addTo(map);
@@ -61,11 +68,38 @@ function onPosition(p, info) {
   me.setLatLng([p.lat, p.lng]); if (!map.hasLayer(me)) me.addTo(map);
   trail.push([p.lat, p.lng]); if (trail.length > 3000) trail.shift(); path.setLatLngs(trail);
   if (!map.getBounds().pad(-0.2).contains([p.lat, p.lng])) map.panTo([p.lat, p.lng], { animate: true });
+  showCapture(p);
   const meta = $('meta');
   meta.textContent = `${p.lat.toFixed(5)}, ${p.lng.toFixed(5)}` + (p.t ? ' · ' + new Date(p.t).toLocaleDateString() : '');
 }
-setInterval(() => { $('kmh').firstChild.nodeValue = (auto || ai?.playing) ? String(Math.round(kmh)) : '0'; }, 250);
+setInterval(() => { const v = (auto || ai?.playing) ? String(Math.round(kmh)) : '0'; $('kmh').firstChild.nodeValue = v; const bc = document.getElementById('bikeCpu'); if (bc) bc.textContent = v; }, 250);
 function setKind(pano) { const k = $('kind'); k.textContent = pano ? '360°' : 'Photo · front only'; k.classList.toggle('pano', pano); }
+
+
+/* ---------- travel modes ---------- */
+function showCapture(p) {
+  const el = $('capt');
+  if (prevCap && p.t && prevCap.t && p.seq && p.seq === prevCap.seq) {
+    const dt = Math.abs(p.t - prevCap.t) / 1000, d = hav(prevCap, p);
+    if (dt > 0.2 && dt < 30 && d < 300 && d > 0.5) {
+      const c = captureClass(d / dt * 3.6);
+      el.textContent = 'shot ' + CAPTURE_LABEL[c]; el.classList.toggle('match', c === travel);
+    }
+  } else if (!p.seq) { el.textContent = '—'; el.classList.remove('match'); }
+  prevCap = p;
+}
+function setTravel(key) {
+  if (!TRAVEL[key]) return;
+  travel = key; store.set('sd_travel', key);
+  document.body.classList.remove('t-walk', 't-bike', 't-car'); document.body.classList.add('t-' + key);
+  document.documentElement.style.setProperty('--tc', T().color);
+  document.querySelectorAll('#travelSeg button').forEach(b => b.classList.toggle('on', b.dataset.travel === key));
+  path.setStyle({ color: T().color }); routeLine.setStyle({ color: T().color });
+  setTiles(); ai && ai.setTravel(key); setLevel(level);
+  if (planned && planned.travel !== key) { planned = null; routeLine.setLatLngs([]); $('rInfo').textContent = 'Travel mode changed: plan the route again.'; $('rAi').disabled = $('rClassic').disabled = true; }
+  $('rTo').placeholder = 'To — ' + ({ walk: 'walking', bike: 'cycling', car: 'driving' })[key] + ' route, e.g. Shillong or lat, lng';
+  $('rAi').textContent = T().label + ' (AI)'; $('rClassic').textContent = T().label + ' (classic)';
+}
 
 /* ================= EXPLORE MODE (MapillaryJS) ================= */
 function makeViewer(id) {
@@ -80,7 +114,7 @@ function onImage(img) {
   cur = img; isPano = img.cameraType === 'spherical';
   if (mode !== 'explore') return;
   setKind(isPano);
-  const p = { lat: img.lngLat.lat, lng: img.lngLat.lng, t: img.capturedAt };
+  const p = { lat: img.lngLat.lat, lng: img.lngLat.lng, t: img.capturedAt, seq: img.sequenceId };
   if (auto && ps && ps.playing) hops = 0;
   onPosition(p); preload(p);
 }
@@ -173,7 +207,7 @@ function ensureAI() {
     onStatus: (s, on) => { const el = $('ai'); el.textContent = s; el.classList.toggle('on', on); },
     onEnd: () => { auto = false; ui(); setAwake(false); toast('End of available imagery on this road.', 3500); },
   });
-  ai.setSpeed(aiKmh());
+  ai.setSpeed(aiKmh()); ai.setTravel(travel);
   return ai;
 }
 async function setMode(m) {
@@ -209,14 +243,16 @@ async function planRoute() {
   if (!A || !B) { info.textContent = 'Could not find ' + (!A ? 'start' : 'destination') + '.'; return; }
   try {
     info.textContent = 'Routing…';
-    const rt = await route(A, B);
-    if (rt.dist > 60000) { info.textContent = `Route is ${(rt.dist / 1000).toFixed(0)} km — pilot limit is 60 km. Pick a closer destination.`; return; }
+    info.textContent = `Finding a ${({ walk: 'walking', bike: 'cycling', car: 'driving' })[travel]} route…`;
+    const rt = await route(A, B, T().router);
+    if (rt.dist > T().maxRouteKm * 1000) { info.textContent = `Route is ${(rt.dist / 1000).toFixed(0)} km — the ${T().label.toLowerCase()} limit is ${T().maxRouteKm} km. Pick a closer destination.`; return; }
     routeLine.setLatLngs(rt.pts.map(p => [p.lat, p.lng])); map.fitBounds(routeLine.getBounds(), { padding: [10, 10] });
     info.textContent = 'Matching street imagery along the route… 0%';
-    const res = await matchRoute(mly, rt, f => { info.textContent = `Matching street imagery along the route… ${Math.round(f * 100)}%`; });
-    planned = { ...res, dist: rt.dist };
+    const res = await matchRoute(mly, rt, f => { info.textContent = `Matching street imagery along the route… ${Math.round(f * 100)}%`; }, travel);
+    planned = { ...res, dist: rt.dist, dur: rt.dur, travel };
     const cov = Math.round(res.coverage * 100);
-    info.textContent = `${(rt.dist / 1000).toFixed(1)} km · ${res.track.length} photos · imagery covers ${cov}% of the route` + (cov < 50 ? ' (gaps will be skipped)' : '');
+    const mins = Math.round(rt.dur / 60), same = Math.round(res.sameMode * 100);
+    info.textContent = `${T().label}: ${(rt.dist / 1000).toFixed(1)} km · ~${mins} min · ${res.track.length} photos · covers ${cov}% · ${same}% shot ${CAPTURE_LABEL[travel]}` + (cov < 50 ? ' (gaps skipped)' : '');
     $('rAi').disabled = $('rClassic').disabled = !res.track.length;
   } catch (e) { info.textContent = 'Route failed: ' + e.message; if (e.badToken) $('tok').style.display = 'flex'; }
 }
@@ -304,6 +340,9 @@ document.addEventListener('keydown', e => {
     case 'e': mode === 'explore' && withPause([ND.TurnRight, ND.StepRight]); break;
     case 'c': if (mode === 'ai' && ai) { ai.yaw = ai.pitch = 0; } else viewer && viewer.setCenter([.5, .5]); break;
     case 'i': setMode(mode === 'ai' ? 'explore' : 'ai'); break;
+    case '1': setTravel('walk'); break;
+    case '2': setTravel('bike'); break;
+    case '3': setTravel('car'); break;
     case 'm': $('map').classList.toggle('hide'); break;
     case 'n': toggleMin(); break;
     case 'v': toggleClean(); break;
@@ -324,6 +363,7 @@ $('mapBtn').onclick = () => $('map').classList.toggle('hide');
 $('panoBtn').onclick = () => { prefPano = !prefPano; store.set('sd_pano', prefPano ? '1' : '0'); ui(); toast(prefPano ? 'Preferring 360° imagery' : 'Using any imagery'); };
 $('preBtn').onclick = () => { preOn = !preOn; store.set('sd_pre', preOn ? '1' : '0'); ui(); if (!preOn) { preQ = []; updPre(); } else { preCenter = null; lastPos && preload(lastPos); } };
 document.querySelectorAll('#modeSeg button').forEach(b => b.onclick = () => setMode(b.dataset.mode));
+document.querySelectorAll('#travelSeg button').forEach(b => b.onclick = () => { setTravel(b.dataset.travel); toast(T().label + ' view'); });
 $('routeBtn').onclick = () => $('routePanel').classList.toggle('hide');
 $('rpClose').onclick = () => $('routePanel').classList.add('hide');
 $('rPlan').onclick = planRoute; $('rAi').onclick = driveRouteAI; $('rClassic').onclick = driveRouteClassic;
@@ -340,5 +380,5 @@ $('tokGo').onclick = () => { const v = $('tokIn').value.trim(); if (!/^MLY\|/.te
 { const s = store.get('sd_token'); if (s) { $('tokIn').value = s; begin(s); } }
 { const sm = store.get('sd_min'); if (sm === '1' || (sm === null && MOBILE)) { document.body.classList.add('min'); $('minBtn').textContent = '+'; } }
 document.addEventListener('visibilitychange', () => { if (document.hidden) stopAll(); });
-setLevel(level); ui(); updPre();
+setTravel(travel); setLevel(level); ui(); updPre();
 if (!NATIVE && 'serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('./sw.js').catch(() => {});

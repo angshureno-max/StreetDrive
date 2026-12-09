@@ -1,4 +1,5 @@
 // Geometry + free web APIs (Mapillary Graph, Nominatim, OSRM)
+import { captureClass as captureClassOf } from './travel.js';
 export const R2D = 180 / Math.PI, D2R = Math.PI / 180;
 
 export function hav(a, b) {
@@ -100,10 +101,13 @@ export async function geocode(q) {
   return null;
 }
 
-/* ---------------- Routing (OSRM demo server, free) ---------------- */
-export async function route(a, b) {
-  const u = `https://router.project-osrm.org/route/v1/driving/${a.lng},${a.lat};${b.lng},${b.lat}?overview=full&geometries=geojson`;
-  const r = await fetch(u); const j = await r.json();
+/* ---------------- Routing (free OSRM servers: foot / bike / car) ---------------- */
+export async function route(a, b, profile = 'routed-car') {
+  const q = `${a.lng},${a.lat};${b.lng},${b.lat}?overview=full&geometries=geojson`;
+  let j;
+  try { j = await (await fetch(`https://routing.openstreetmap.de/${profile}/route/v1/driving/${q}`)).json(); }
+  catch (e) { j = null; }
+  if ((!j || !j.routes) && profile === 'routed-car') j = await (await fetch(`https://router.project-osrm.org/route/v1/driving/${q}`)).json();
   if (!j.routes || !j.routes[0]) throw new Error(j.message || 'No route found');
   const rt = j.routes[0];
   return { pts: rt.geometry.coordinates.map(c => ({ lat: c[1], lng: c[0] })), dist: rt.distance, dur: rt.duration };
@@ -125,7 +129,7 @@ export function resample(pts, step) {
 
 /* Build a drive track along a route: for every sample, the best Mapillary image
    within `tol` m that faces along the route (or is 360°). */
-export async function matchRoute(mly, rt, onProgress) {
+export async function matchRoute(mly, rt, onProgress, mode = 'car') {
   const samples = resample(rt.pts, 12);
   const chunks = [];
   for (let i = 0; i < samples.length; i += 30) chunks.push(samples.slice(i, i + 31));
@@ -137,7 +141,7 @@ export async function matchRoute(mly, rt, onProgress) {
     const pad = 0.0003;
     try {
       const data = await mly.imagesInBbox([minLng - pad, minLat - pad, maxLng + pad, maxLat + pad],
-        'id,computed_geometry,geometry,computed_compass_angle,compass_angle,is_pano', 2000);
+        'id,computed_geometry,geometry,computed_compass_angle,compass_angle,is_pano,captured_at,sequence', 2000);
       for (const x of data) { const f = toFrame(x); if (f) pool.set(f.id, f); }
     } catch (e) { if (e.badToken) throw e; }
     done++; onProgress && onProgress(done / chunks.length);
@@ -145,6 +149,17 @@ export async function matchRoute(mly, rt, onProgress) {
   // 3 requests in flight
   let idx = 0;
   await Promise.all([0, 1, 2].map(async () => { while (idx < work.length) await work[idx++](); }));
+
+  // how each sequence was captured (walking / cycling / driving), from its own speed
+  const bySeq = new Map();
+  for (const f of pool.values()) if (f.seq && f.t) (bySeq.get(f.seq) || bySeq.set(f.seq, []).get(f.seq)).push(f);
+  const seqClass = new Map();
+  for (const [sq, arr] of bySeq) {
+    arr.sort((a, b) => a.t - b.t); const v = [];
+    for (let i = 1; i < arr.length; i++) { const dt = (arr[i].t - arr[i - 1].t) / 1000, d = hav(arr[i], arr[i - 1]); if (dt > 0.2 && dt < 30 && d < 300) v.push(d / dt * 3.6); }
+    if (v.length >= 2) { v.sort((a, b) => a - b); seqClass.set(sq, captureClassOf(v[v.length >> 1])); }
+  }
+  for (const f of pool.values()) f.cap = seqClass.get(f.seq) || null;
 
   // spatial hash for quick lookup
   const cell = 0.0004, grid = new Map();
@@ -158,11 +173,13 @@ export async function matchRoute(mly, rt, onProgress) {
       for (const f of grid.get((ci + di) + ':' + (cj + dj)) || []) {
         const d = hav(s, f); if (d > 22) continue;
         const ad = f.pano ? 0 : angDiff(f.compass, s.h); if (ad > 55) continue;
-        const score = d + ad * 0.3 - (f.pano ? 3 : 0);
+        let score = d + ad * 0.3 - (f.pano ? 3 : 0);
+        if (f.cap) score += f.cap === mode ? -6 : 8;       // prefer imagery captured the same way
         if (score < bestScore) { bestScore = score; best = f; }
       }
     }
     if (best) { matched++; if (!track.length || track[track.length - 1].id !== best.id) track.push({ ...best, routeH: s.h }); }
   }
-  return { track, coverage: samples.length ? matched / samples.length : 0, samples: samples.length };
+  const same = track.filter(f => f.cap === mode).length;
+  return { track, coverage: samples.length ? matched / samples.length : 0, samples: samples.length, sameMode: track.length ? same / track.length : 0 };
 }

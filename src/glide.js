@@ -2,6 +2,7 @@
 // then glides a camera through it and blends into the next photo.
 import * as THREE from 'three';
 import { hav, brg, angDiff, toFrame } from './geo.js';
+import { TRAVEL } from './travel.js';
 
 const VS = /* glsl */`
 uniform sampler2D depthMap; uniform float hasDepth, isPano, tanH, tanV, hfov, vfov, invNear, invFar;
@@ -25,6 +26,7 @@ void main(){ gl_FragColor = vec4(texture2D(map, vUv).rgb, opacity); }`;
 
 const PHOTO_HFOV = 66, PANO_HFOV = 120, PANO_VFOV = 80;
 const Z_NEAR = 3, Z_FAR = 70;
+const sd = (a, b) => ((a - b) % 360 + 540) % 360 - 180;   // signed angle a-b in (-180,180]
 const smooth = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
 
 export class AIDrive {
@@ -37,6 +39,7 @@ export class AIDrive {
     this.frames = new Map();          // index -> loaded frame {tex, dtex, ...}
     this.inflight = new Set(); this.depthWait = new Map(); this.reqId = 0;
     this.backend = 'loading'; this.lastMs = 0; this.running = false;
+    this.travel = TRAVEL.car; this.phase = 0; this.leanNow = 0; this._prevView = null;
 
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance' });
     this.renderer.setPixelRatio(Math.min(2, devicePixelRatio || 1));
@@ -59,7 +62,7 @@ export class AIDrive {
 
   /* ---------- worker ---------- */
   _onWorker(m) {
-    if (m.type === 'progress') this.onStatus && this.onStatus(`AI: downloading model ${Math.round(m.pct * 100)}%`, false);
+    if (m.type === 'progress') this.onStatus && this.onStatus(m.pct >= 0.999 ? 'AI: preparing model (first run ~30 s)…' : `AI: downloading model ${Math.round(m.pct * 100)}%`, false);
     else if (m.type === 'ready') { this.backend = m.backend; this.onStatus && this.onStatus('AI: depth on ' + m.backend.replace('/', ' · '), true); }
     else if (m.type === 'failed') { this.backend = 'off'; this.aiOn = false; this.onStatus && this.onStatus('AI: unavailable — 2D glide', false); for (const r of this.depthWait.values()) r(null); this.depthWait.clear(); }
     else if (m.type === 'depth') {
@@ -82,7 +85,7 @@ export class AIDrive {
   setTrack(track, label) {
     this.stop(); this._clearFrames();
     this.track = track; this.cur = 0; this.next = -1; this.t = 0; this.dirLabel = label || '';
-    this.yaw = 0; this.pitch = 0;
+    this.yaw = 0; this.pitch = 0; this.hView = null;
     this._pump();
     if (!this.running) { this.running = true; this._last = performance.now(); requestAnimationFrame(t => this._loop(t)); }
   }
@@ -141,8 +144,14 @@ export class AIDrive {
       const blob = await (await fetch(f.url)).blob();
       const bmp = await createImageBitmap(blob);
       // heading to look along: route direction, else direction of travel, else camera compass
-      const nxt = this.track[i + 3] && this.track[i + 3].lat !== undefined ? this.track[i + 3] : null;
-      const head = f.routeH ?? (nxt ? brg(f, nxt) : f.compass);
+      // look-ahead point ≥25 m along the track → stable heading despite GPS noise
+      let nxt = null;
+      for (let j = i + 1; j < Math.min(this.track.length, i + 40); j++) {
+        const q = this.track[j]; if (q.lat === undefined) break; if (q.bad) continue;
+        nxt = q; if (hav(f, q) >= 25) break;
+      }
+      let head = nxt && hav(f, nxt) > 3 ? brg(f, nxt) : (f.routeH ?? f.compass);
+      if (!f.pano) head = f.compass;          // a normal photo can only look where it was taken
       const c = document.createElement('canvas'); const g = c.getContext('2d');
       let isPano = f.pano;
       if (isPano) {
@@ -196,6 +205,7 @@ export class AIDrive {
   play() { this.playing = true; }
   stop() { this.playing = false; }
   setSpeed(kmh) { this.speed = kmh; }
+  setTravel(key) { this.travel = TRAVEL[key] || TRAVEL.car; }
   setAI(on) { this.aiOn = on && this.backend !== 'off'; }
   _bindLook() {
     let id = null, x = 0, y = 0, lastTap = 0;
@@ -216,9 +226,9 @@ export class AIDrive {
     this.renderer.setSize(w, h, false); this.aspect = w / h;
   }
   _fit(cam, fr) {   // "cover" the screen with the photo, leaving room for looking around
-    const a = this.aspect, wantH = fr.isPano ? 78 : fr.hf * 0.86;
+    const k = this.travel.cam.fov, a = this.aspect, wantH = fr.isPano ? 90 * k : fr.hf * k;
     let v = 2 * Math.atan(Math.tan(wantH * Math.PI / 360) / a) * 180 / Math.PI;
-    v = Math.min(v, fr.vf * 0.86);
+    v = Math.min(v, fr.vf * Math.min(0.9, k));
     if (cam.fov !== v || cam.aspect !== a) { cam.fov = v; cam.aspect = a; cam.updateProjectionMatrix(); }
   }
 
@@ -252,19 +262,33 @@ export class AIDrive {
     // draw
     const r = this.renderer; r.setClearColor(0x000000, 1); r.clear();
     for (const f of this.frames.values()) f.mesh.visible = false;
-    const yaw = -this.yaw * Math.PI / 180, pitch = -this.pitch * Math.PI / 180;
+    const pitch = -this.pitch * Math.PI / 180;
     if (A) {
+      // one world heading for both photos, eased toward the direction of travel
+      const target = B ? A.head + sd(B.head, A.head) * smooth(0.2, 1, this.t) : A.head;
+      if (this.hView === null || this.hView === undefined) this.hView = A.head;
+      this.hView = (this.hView + sd(target, this.hView) * Math.min(1, dt * 3) + 360) % 360;
+      // body motion for the travel mode: walking bob/sway, bike lean into turns, car road buzz
+      const c = this.travel.cam, moving = this.playing && !waiting ? 1 : 0;
+      const turnRate = this._prevView == null ? 0 : sd(this.hView, this._prevView) / Math.max(dt, 1e-3);
+      this._prevView = this.hView;
+      this.phase += dt * c.bobHz * 2 * Math.PI * moving * Math.min(1.6, Math.max(0.6, this.speed / (this.travel === TRAVEL.walk ? 5 : 18)));
+      const leanTarget = Math.max(-9, Math.min(9, turnRate * c.lean * Math.min(1, this.speed / 15))) * moving;
+      this.leanNow += (leanTarget - this.leanNow) * Math.min(1, dt * 2.5);
+      const bobY = c.bob * Math.abs(Math.sin(this.phase)) * moving + (Math.random() - 0.5) * c.shake * moving;
+      const roll = (c.roll * Math.sin(this.phase) * moving - this.leanNow) * Math.PI / 180;
+      const camYaw = fr => { const lim = fr.isPano ? 35 : 12; return -Math.max(-lim, Math.min(lim, sd(this.hView, fr.head) + this.yaw)) * Math.PI / 180; };
       const travel = Math.min(2.2, Math.max(0.6, (this._dist || 8) * 0.22));
       const e = this.t;
       this._fit(this.camA, A);
-      this.camA.position.set(0, 0, -travel * e); this.camA.rotation.set(pitch, yaw, 0);
+      this.camA.position.set(0, bobY, -travel * e); this.camA.rotation.set(pitch, camYaw(A), roll);
       A.mesh.visible = true; A.mat.uniforms.opacity.value = 1;
       r.render(this.scene, this.camA); A.mesh.visible = false;
-      const fade = B ? smooth(0.45, 1.0, e) : 0;
+      const fade = B ? smooth(A.mat.uniforms.hasDepth.value ? 0.62 : 0.45, 1.0, e) : 0;   // short blend = less ghosting
       if (B && fade > 0) {
         r.clearDepth();
         this._fit(this.camB, B);
-        this.camB.position.set(0, 0, travel * 0.6 * (1 - e)); this.camB.rotation.set(pitch, yaw, 0);
+        this.camB.position.set(0, bobY, travel * 0.6 * (1 - e)); this.camB.rotation.set(pitch, camYaw(B), roll);
         B.mesh.visible = true; B.mat.uniforms.opacity.value = fade;
         r.render(this.scene, this.camB); B.mesh.visible = false;
       }

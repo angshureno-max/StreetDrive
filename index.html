@@ -15,20 +15,54 @@
 <div id="mly"></div>
 <div id="glide"><canvas id="glideCanvas"></canvas><div id="glideMsg"></div></div>
 
+<!-- view overlays per travel mode (decorative, click-through) -->
+<div id="cockpit" aria-hidden="true">
+  <svg class="ov car" viewBox="0 0 1000 300" preserveAspectRatio="none">
+    <defs>
+      <linearGradient id="dash" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2a2e34"/><stop offset=".25" stop-color="#16191d"/><stop offset="1" stop-color="#08090b"/></linearGradient>
+      <linearGradient id="glare" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#fff" stop-opacity="0"/><stop offset=".5" stop-color="#fff" stop-opacity=".10"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient>
+    </defs>
+    <path d="M0 300 L0 150 Q500 70 1000 150 L1000 300 Z" fill="url(#dash)"/>
+    <path d="M80 150 Q500 82 920 150" stroke="url(#glare)" stroke-width="3" fill="none"/>
+    <path d="M0 150 Q500 70 1000 150" stroke="#000" stroke-opacity=".6" stroke-width="2" fill="none"/>
+  </svg>
+  <svg class="ov car pillars" viewBox="0 0 1000 1000" preserveAspectRatio="none">
+    <path d="M0 0 L42 0 L0 520 Z" fill="#0b0c0e" fill-opacity=".9"/>
+    <path d="M1000 0 L958 0 L1000 520 Z" fill="#0b0c0e" fill-opacity=".9"/>
+    <rect x="0" y="0" width="1000" height="22" fill="#0b0c0e" fill-opacity=".85"/>
+  </svg>
+  <svg class="ov bike" viewBox="0 0 1000 300" preserveAspectRatio="xMidYMax meet">
+    <g fill="none" stroke-linecap="round">
+      <path d="M150 210 Q300 150 500 165 Q700 150 850 210" stroke="#15181c" stroke-width="26"/>
+      <path d="M150 210 Q300 150 500 165 Q700 150 850 210" stroke="#3a4048" stroke-width="6" stroke-opacity=".7"/>
+      <path d="M95 228 L205 196" stroke="#0d0f12" stroke-width="44"/>
+      <path d="M795 196 L905 228" stroke="#0d0f12" stroke-width="44"/>
+      <path d="M500 165 L500 300" stroke="#15181c" stroke-width="40"/>
+    </g>
+    <rect x="462" y="128" width="76" height="40" rx="8" fill="#101317" stroke="#3a4048" stroke-width="3"/>
+    <text id="bikeCpu" x="500" y="156" text-anchor="middle" font-size="22" font-family="system-ui,sans-serif" fill="#8fd8ff" font-weight="700">0</text>
+  </svg>
+</div>
+
 <div id="top" class="hud">
   <div class="row">
     <div class="seg keep" id="modeSeg">
       <button data-mode="explore" class="on">Explore</button>
       <button data-mode="ai">AI Drive</button>
     </div>
+    <div class="seg keep" id="travelSeg">
+      <button data-travel="walk">Walk</button>
+      <button data-travel="bike">Bike</button>
+      <button data-travel="car" class="on">Car</button>
+    </div>
     <span class="grow"></span>
-    <button id="routeBtn" title="Route A → B">Route</button>
     <button id="minBtn" class="keep ico" title="Minimise panels">–</button>
     <button id="cleanBtn" class="keep ico" title="Full view">⛶</button>
   </div>
   <div class="row" id="searchRow">
     <input id="q" placeholder="Search place or lat, lng" enterkeyhint="go">
     <button id="go">Go</button>
+    <button id="routeBtn" title="Route A → B">Route</button>
     <button id="rnd" title="Random city">Rnd</button>
     <button id="panoBtn" class="on" title="Prefer 360° imagery">360°</button>
     <button id="preBtn" class="on" title="Preload 500 m">500 m</button>
@@ -47,7 +81,7 @@
 
 <div id="gauge" class="hud">
   <div id="kmh">0<small>km/h</small></div>
-  <span id="mode">MANUAL</span><span id="kind">—</span>
+  <span id="mode">MANUAL</span><span id="kind">—</span><span id="capt" title="How this imagery was captured">—</span>
   <div id="ai">AI: —</div>
   <div id="pre">Preload: —</div>
   <div id="meta">—</div>
