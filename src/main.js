@@ -325,11 +325,13 @@ async function setMode(m) {
   stopAll();
   if (m === 'ai') {
     if (!cur && !planned) { toast('Pick a place first'); return; }
+    // read the explore view direction BEFORE hiding the viewer (a hidden viewer never answers)
+    let povHead = cur ? (cur.computedCompassAngle ?? cur.compassAngle ?? 0) : 0;
+    try { if (viewer) povHead = (await Promise.race([viewer.getPointOfView(), new Promise((_, j) => setTimeout(j, 500))])).bearing; } catch (e) {}
     mode = 'ai'; document.body.classList.add('ai'); ensureAI().resume();
     if (!ai.track.length || ai.dirLabel !== 'route') {
       try {
-        let head = cur.computedCompassAngle ?? cur.compassAngle ?? 0;
-        try { head = (await viewer.getPointOfView()).bearing; } catch (e) {}
+        let head = povHead;
         if (!dirFwd) head = (head + 180) % 360;
         const n = await startFreeDrive(head);
         if (!n) await ai.fromSequence({ id: cur.id, sequenceId: cur.sequenceId }, dirFwd);
