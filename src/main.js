@@ -208,16 +208,17 @@ let aiHead = 0, extending = null;
 async function spatialPath(from, head, meters, exclude) {
   const out = []; let p = { lat: from.lat, lng: from.lng }, h = head, run = 0, prevSeq = from.seq;
   const step = Math.max(5, Math.min(14, aiKmh() / 3.6 * 0.45));          // metres between picked photos
-  let pool = [], poolC = null;
+  let pool = [], poolC = null, poolFrom = null;
   const loadPool = async () => {
     const r = h * Math.PI / 180, k = Math.cos(p.lat * Math.PI / 180);
+    poolFrom = { lat: p.lat, lng: p.lng };
     poolC = { lat: p.lat + Math.cos(r) * 90 / 110574, lng: p.lng + Math.sin(r) * 90 / (111320 * k) };
     const data = await mly.imagesInBbox(bboxAround(poolC, 130), 'id,geometry,computed_compass_angle,is_pano,sequence', 2000);
     pool = data.filter(x => x.geometry).map(x => ({ id: x.id, lat: x.geometry.coordinates[1], lng: x.geometry.coordinates[0], compass: x.computed_compass_angle ?? 0, pano: !!x.is_pano, seq: x.sequence }));
   };
   await loadPool();
   while (run < meters) {
-    if (hav(p, poolC) > 60) await loadPool();
+    if (hav(p, poolFrom) > 120) await loadPool();      // area search covers ~200 m ahead; refresh after 120 m
     let best = null, bs = 1e9;
     for (const [lo, hi, tol] of [[0.6, 2.5, 30], [0.4, 5, 45], [0.3, 8, 60]]) {
       for (const q of pool) {
