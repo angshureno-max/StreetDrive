@@ -53,14 +53,20 @@ export class World3D {
     this.yaw = 0; this.pitch = 0; this.aiOn = true; this.travel = TRAVEL.car;
     this.frames = new Map(); this.inflight = new Set(); this.depthWait = new Map(); this.reqId = 0;
     this.backend = 'loading'; this.lastMs = 0; this.running = false; this.origin = null;
-    this.phase = 0; this.leanNow = 0; this.hView = null; this._prevView = null; this.best = null; this.fade = null;
+    this.phase = 0; this.leanNow = 0; this.hView = null; this._prevView = null;
 
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: !mobile, powerPreference: 'high-performance' });
     this.renderer.setPixelRatio(Math.min(2, devicePixelRatio || 1));
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0x9cc3e6);
-    this.scene.fog = new THREE.Fog(0x9cc3e6, 90, MAX_RANGE + 20);
-    this.cam = new THREE.PerspectiveCamera(70, 1, 0.1, 400); this.cam.up.set(0, 0, 1);
+    // holes (places no photo saw) fade sky → horizon haze → road grey instead of flashing bright blue
+    const bg = document.createElement('canvas'); bg.width = 2; bg.height = 256;
+    const bgc = bg.getContext('2d'), gr = bgc.createLinearGradient(0, 0, 0, 256);
+    gr.addColorStop(0, '#8fb6dc'); gr.addColorStop(0.48, '#c3cdd4'); gr.addColorStop(0.56, '#7b8085'); gr.addColorStop(1, '#4b4f54');
+    bgc.fillStyle = gr; bgc.fillRect(0, 0, 2, 256);
+    this.scene.background = new THREE.CanvasTexture(bg); this.scene.background.colorSpace = THREE.SRGBColorSpace;
+    this.scene.fog = new THREE.Fog(0xb8c4cd, 80, MAX_RANGE + 20);
+    // near plane 1.2 m: never fly through stray geometry right at the lens
+    this.cam = new THREE.PerspectiveCamera(70, 1, 1.2, 400); this.cam.up.set(0, 0, 1);
 
     this.worker = new Worker(new URL('./depth.worker.js', import.meta.url), { type: 'module' });
     this.worker.onmessage = e => this._onWorker(e.data);
@@ -96,7 +102,7 @@ export class World3D {
   setTrack(track, label) {
     this.stop(); this._clearFrames();
     this.track = track; this.cur = 0; this.next = -1; this.t = 0; this.dirLabel = label || '';
-    this.yaw = 0; this.pitch = 0; this.hView = null; this.origin = null; this.best = null; this.fade = null;
+    this.yaw = 0; this.pitch = 0; this.hView = null; this.origin = null;
     this._pump();
     this.resume();
   }
@@ -239,15 +245,14 @@ export class World3D {
       const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace; tex.minFilter = THREE.LinearFilter; tex.generateMipmaps = false;
       if (pano) { tex.wrapS = THREE.RepeatWrapping; }
       const mat = new THREE.MeshBasicMaterial({ map: tex, side: THREE.DoubleSide, polygonOffset: true, fog: true });
-      const fadeMat = new THREE.MeshBasicMaterial({ map: tex, side: THREE.DoubleSide, transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -400, fog: true });
       const mesh = new THREE.Mesh(geo, mat); mesh.frustumCulled = false;
       this.scene.add(mesh);
       const fwd = camToWorld(R, [0, 0, 1]);
-      this.frames.set(i, { i, f, mesh, mat, fadeMat, tex, C, pano, head: (Math.atan2(fwd[0], fwd[1]) / D2R + 360) % 360, depth: !!disp });
+      this.frames.set(i, { i, f, mesh, mat, tex, C, pano, head: (Math.atan2(fwd[0], fwd[1]) / D2R + 360) % 360, depth: !!disp });
     } catch (e) { this.track[i].bad = true; if (this.next === i) this.next = -1; }
     finally { this.inflight.delete(i); }
   }
-  _dispose(fr) { this.scene.remove(fr.mesh); fr.mesh.geometry.dispose(); fr.mat.dispose(); fr.fadeMat.dispose(); fr.tex.dispose(); }
+  _dispose(fr) { this.scene.remove(fr.mesh); fr.mesh.geometry.dispose(); fr.mat.dispose(); fr.tex.dispose(); }
   _clearFrames() { for (const f of this.frames.values()) this._dispose(f); this.frames.clear(); }
 
   /* ---------- control ---------- */
@@ -318,22 +323,13 @@ export class World3D {
         const ahead = (dx * dir.x + dy * dir.y) / (d || 1);
         return { fr, score: d + (ahead < -0.2 && d > 1.5 ? 6 : 0) + (fr.pano ? 0 : 2 * (1 - Math.max(0, Math.cos(sd(fr.head, this.hView + this.yaw) * D2R)))) * 4 };
       }).sort((p, q) => p.score - q.score);
-      ranked.forEach((r, k) => { r.fr.mat.polygonOffsetFactor = -1; r.fr.mat.polygonOffsetUnits = -(ranked.length - k) * 60; r.fr.mesh.renderOrder = k; r.fr.mesh.material = r.fr.mat; r.fr.mesh.visible = true; });
-      const best = ranked[0] && ranked[0].fr;
-      if (best && this.best && best !== this.best && this.frames.has(this.best.i)) this.fade = { fr: this.best, a: 1 };
-      this.best = best;
-      const r = this.renderer; r.autoClear = true; r.render(this.scene, this.cam);
-      // short cross-fade from the previous best photo so texture switches don't pop
-      if (this.fade && this.frames.has(this.fade.fr.i)) {
-        this.fade.a -= dt / 0.35;
-        if (this.fade.a > 0) {
-          for (const fr of this.frames.values()) fr.mesh.visible = fr === this.fade.fr;
-          this.fade.fr.mesh.material = this.fade.fr.fadeMat; this.fade.fr.fadeMat.opacity = this.fade.a;
-          r.autoClear = false; r.render(this.scene, this.cam); r.autoClear = true;
-          this.fade.fr.mesh.material = this.fade.fr.mat;
-          for (const fr of this.frames.values()) fr.mesh.visible = true;
-        } else this.fade = null;
-      } else this.fade = null;
+      // only the few best photos are drawn: fewer misregistered layers, less clutter
+      const maxShow = this.mobile ? 3 : 4;
+      ranked.forEach((r, k) => {
+        r.fr.mat.polygonOffsetFactor = -1; r.fr.mat.polygonOffsetUnits = -(ranked.length - k) * 60; r.fr.mesh.renderOrder = k;
+        r.fr.mesh.visible = k < maxShow && r.score < 60;
+      });
+      this.renderer.render(this.scene, this.cam);
     } else { this.renderer.render(this.scene, this.cam); }
     requestAnimationFrame(t => this._loop(t));
   }
