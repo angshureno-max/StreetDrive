@@ -1,0 +1,344 @@
+// World 3D: every photo is placed at its real camera pose (Mapillary SfM) in one
+// shared metric world. On-device AI depth is scaled to metres by fitting the road
+// surface, turned into a world-space mesh, and one camera flies through it — so
+// buildings, cars and poles stay put between photos instead of morphing.
+import * as THREE from 'three';
+import { hav, toFrame } from './geo.js';
+import { TRAVEL } from './travel.js';
+
+const D2R = Math.PI / 180, MAX_RANGE = 150;
+const sd = (a, b) => ((a - b) % 360 + 540) % 360 - 180;
+
+/* ---------- camera models (OpenSfM / Mapillary conventions) ---------- */
+function rotMat(rv) {                       // axis-angle → 3x3 world→camera (row-major)
+  if (!rv) return null;
+  const a = Math.hypot(rv[0], rv[1], rv[2]); if (!a) return [1, 0, 0, 0, 1, 0, 0, 0, 1];
+  const [x, y, z] = rv.map(v => v / a), c = Math.cos(a), s = Math.sin(a), C = 1 - c;
+  return [c + x * x * C, x * y * C - z * s, x * z * C + y * s,
+          y * x * C + z * s, c + y * y * C, y * z * C - x * s,
+          z * x * C - y * s, z * y * C + x * s, c + z * z * C];
+}
+function rotFromHeading(h) {                // fallback when a photo has no SfM rotation
+  const s = Math.sin(h * D2R), c = Math.cos(h * D2R);
+  return [c, -s, 0, 0, 0, -1, s, c, 0];       // rows: right, down, forward (ENU world)
+}
+const camToWorld = (R, v) => [R[0] * v[0] + R[3] * v[1] + R[6] * v[2], R[1] * v[0] + R[4] * v[1] + R[7] * v[2], R[2] * v[0] + R[5] * v[1] + R[8] * v[2]];
+
+// unit ray in camera coords (x right, y down, z forward) for normalised image coords u,v ∈ [0,1]
+function makeRay(f, aspect) {
+  const type = f.camType, cp = f.cp || [];
+  if (type === 'spherical' || type === 'equirectangular') {
+    return (u, v) => { const lng = (u - 0.5) * 2 * Math.PI, lat = (0.5 - v) * Math.PI;
+      return [Math.cos(lat) * Math.sin(lng), -Math.sin(lat), Math.cos(lat) * Math.cos(lng)]; };
+  }
+  const focal = cp[0] || 0.85, k1 = cp[1] || 0, k2 = cp[2] || 0;
+  const wN = aspect >= 1 ? 1 : aspect, hN = aspect >= 1 ? 1 / aspect : 1;   // sfm coords are normalised by max(w,h)
+  if (type === 'fisheye') {
+    return (u, v) => { const x = (u - 0.5) * wN / focal, y = (v - 0.5) * hN / focal, td = Math.hypot(x, y);
+      if (td < 1e-6) return [0, 0, 1];
+      let th = td; for (let i = 0; i < 3; i++) th = td / (1 + k1 * th * th + k2 * th ** 4);
+      const s = Math.sin(th) / td; return [x * s, y * s, Math.cos(th)]; };
+  }
+  return (u, v) => { const xd = (u - 0.5) * wN / focal, yd = (v - 0.5) * hN / focal, rd = Math.hypot(xd, yd);
+    let r = rd; for (let i = 0; i < 3; i++) r = rd / (1 + k1 * r * r + k2 * r ** 4);
+    const k = rd > 1e-6 ? r / rd : 1, x = xd * k, y = yd * k, n = Math.hypot(x, y, 1); return [x / n, y / n, 1 / n]; };
+}
+
+export class World3D {
+  constructor({ canvas, msg, mly, onFrame, onStatus, onEnd, mobile }) {
+    Object.assign(this, { canvas, msgEl: msg, mly, onFrame, onStatus, onEnd, mobile });
+    this.ahead = mobile ? 4 : 6;
+    this.track = []; this.cur = 0; this.next = -1; this.t = 0;
+    this.playing = false; this.speed = 30; this.dirLabel = '';
+    this.yaw = 0; this.pitch = 0; this.aiOn = true; this.travel = TRAVEL.car;
+    this.frames = new Map(); this.inflight = new Set(); this.depthWait = new Map(); this.reqId = 0;
+    this.backend = 'loading'; this.lastMs = 0; this.running = false; this.origin = null;
+    this.phase = 0; this.leanNow = 0; this.hView = null; this._prevView = null; this.best = null; this.fade = null;
+
+    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: !mobile, powerPreference: 'high-performance' });
+    this.renderer.setPixelRatio(Math.min(2, devicePixelRatio || 1));
+    this.scene = new THREE.Scene();
+    this.scene.background = new THREE.Color(0x9cc3e6);
+    this.scene.fog = new THREE.Fog(0x9cc3e6, 90, MAX_RANGE + 20);
+    this.cam = new THREE.PerspectiveCamera(70, 1, 0.1, 400); this.cam.up.set(0, 0, 1);
+
+    this.worker = new Worker(new URL('./depth.worker.js', import.meta.url), { type: 'module' });
+    this.worker.onmessage = e => this._onWorker(e.data);
+    this.worker.postMessage({ type: 'init' });
+    this.onStatus && this.onStatus('AI: downloading depth model…', false);
+    this._bindLook();
+    this._ro = new ResizeObserver(() => this._resize()); this._ro.observe(canvas); this._resize();
+  }
+
+  /* ---------- AI depth worker ---------- */
+  _onWorker(m) {
+    const st = (s, on) => this.onStatus && this.onStatus(s, on);
+    if (m.type === 'progress') st(m.pct >= 0.999 ? 'AI: preparing model (first run ~30 s)…' : `AI: downloading model ${Math.round(m.pct * 100)}%`, false);
+    else if (m.type === 'ready') { this.backend = m.backend; st('3D world · ' + m.backend.replace('/', ' · '), true); }
+    else if (m.type === 'failed') { this.backend = 'off'; this.aiOn = false; st('3D world · AI unavailable (flat model)', false); for (const r of this.depthWait.values()) r(null); this.depthWait.clear(); }
+    else if (m.type === 'depth') {
+      const r = this.depthWait.get(m.id); this.depthWait.delete(m.id);
+      if (m.ok) { this.lastMs = m.ms; st(`3D world · ${this.backend.replace('/', ' · ')} · ${Math.round(m.ms)} ms/frame`, true); }
+      r && r(m.ok ? m : null);
+    }
+  }
+  _depth(img) {
+    if (!this.aiOn) return Promise.resolve(null);
+    const id = ++this.reqId;
+    return new Promise(res => {
+      this.depthWait.set(id, res);
+      setTimeout(() => { if (this.depthWait.has(id)) { this.depthWait.delete(id); res(null); } }, 20000);
+      this.worker.postMessage({ type: 'depth', id, w: img.width, h: img.height, buf: img.data.buffer }, [img.data.buffer]);
+    });
+  }
+
+  /* ---------- tracks (same interface as the 2.5D glide) ---------- */
+  setTrack(track, label) {
+    this.stop(); this._clearFrames();
+    this.track = track; this.cur = 0; this.next = -1; this.t = 0; this.dirLabel = label || '';
+    this.yaw = 0; this.pitch = 0; this.hView = null; this.origin = null; this.best = null; this.fade = null;
+    this._pump();
+    this.resume();
+  }
+  async fromSequence(img, forward) {
+    const ids = await this.mly.sequenceIds(img.sequenceId || img.seq);
+    let i = ids.indexOf(img.id); if (i < 0) i = 0;
+    this.setTrack((forward ? ids.slice(i) : ids.slice(0, i + 1).reverse()).map(id => ({ id })), 'sequence');
+  }
+  get current() { return this.track[this.cur]; }
+
+  async _ensureMeta(from, to) {
+    const need = [];
+    for (let i = from; i < Math.min(this.track.length, to); i++) { const f = this.track[i]; if (!f.bad && (f.lat === undefined || !f.url || f.rot === undefined)) need.push(f.id); }
+    if (!need.length) return;
+    const recs = await this.mly.imagesById(need);
+    const byId = new Map(recs.map(r => [r.id, toFrame(r)]));
+    for (let i = from; i < Math.min(this.track.length, to); i++) {
+      if (!need.includes(this.track[i].id)) continue;
+      const f = byId.get(this.track[i].id);
+      if (f) this.track[i] = { ...f, routeH: this.track[i].routeH }; else this.track[i].bad = true;
+    }
+  }
+  _enu(f) {
+    if (!this.origin) this.origin = { lat: f.lat, lng: f.lng, k: Math.cos(f.lat * D2R) };
+    const o = this.origin;
+    return [(f.lng - o.lng) * 111320 * o.k, (f.lat - o.lat) * 110574, this._camH(f)];
+  }
+  _camH(f) { return f.camType === 'spherical' ? 2.2 : 1.8; }      // typical mount heights (m)
+  _spacing() {
+    const mps = this.speed / 3.6, aiS = this.aiOn ? Math.max(0.15, (this.lastMs || 400) / 1000) : 0.15;
+    return Math.max(4, Math.min(35, mps * aiS * 1.5));
+  }
+  _plan() {
+    const out = []; let j = this.cur; const sp = this._spacing();
+    while (out.length < this.ahead) {
+      const a = this.track[j]; let k = j + 1;
+      while (k < this.track.length && (this.track[k].bad || (this.track[k].lat !== undefined && hav(a, this.track[k]) < sp))) k++;
+      if (k >= this.track.length || this.track[k].lat === undefined) break;
+      out.push(k); j = k;
+    }
+    return out;
+  }
+  async _pump() {
+    if (this._pumping) return; this._pumping = true;
+    try {
+      await this._ensureMeta(this.cur, this.cur + 60);
+      const want = [this.cur, ...this._plan()];
+      if (!(this.t > 0.3 && this.frames.has(this.next))) this.next = want[1] ?? -1;
+      if (this.next >= 0 && !want.includes(this.next)) want.push(this.next);
+      // keep two frames behind us for continuity
+      const behind = [...this.frames.keys()].filter(i => i < this.cur).sort((a, b) => b - a).slice(0, 2);
+      for (const i of want) if (!this.frames.has(i) && !this.inflight.has(i)) this._load(i);
+      for (const [i, fr] of this.frames) if (!want.includes(i) && !behind.includes(i)) { this._dispose(fr); this.frames.delete(i); }
+    } catch (e) { this.onStatus && this.onStatus('3D world: ' + e.message, false); }
+    finally { this._pumping = false; }
+  }
+
+  /* ---------- build one photo's world-space mesh ---------- */
+  async _load(i) {
+    const f = this.track[i]; if (!f || !f.url) return;
+    this.inflight.add(i);
+    try {
+      const bmp = await createImageBitmap(await (await fetch(f.url)).blob());
+      const pano = f.camType === 'spherical' || f.camType === 'equirectangular';
+      const c = document.createElement('canvas'); const maxW = pano ? 2048 : 1280, s = Math.min(1, maxW / bmp.width);
+      c.width = Math.round(bmp.width * s); c.height = Math.round(bmp.height * s);
+      c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height); bmp.close && bmp.close();
+      const aspect = c.width / c.height;
+
+      // depth (relative inverse depth, 0..255, near = bright)
+      let disp = null, dw = 0, dh = 0;
+      if (this.aiOn) {
+        dw = pano ? 640 : 384; dh = Math.round(dw / aspect);
+        const dc = document.createElement('canvas'); dc.width = dw; dc.height = dh;
+        const dg = dc.getContext('2d'); dg.drawImage(c, 0, 0, dw, dh);
+        const r = await this._depth(dg.getImageData(0, 0, dw, dh));
+        if (r) { disp = new Uint8Array(r.buf); dw = r.w; dh = r.h; }
+      }
+
+      const R = rotMat(f.rot) || rotFromHeading(f.compass || 0);
+      const C = this._enu(f), H = this._camH(f), ray = makeRay(f, aspect);
+      const dAt = (u, v) => disp[Math.min(dh - 1, Math.floor(v * dh)) * dw + Math.min(dw - 1, Math.floor(u * dw))] / 255;
+
+      // metric scale: road pixels must lie on the ground plane H metres below the camera.
+      // Depth Anything gives affine inverse depth → fit 1/range = a·disp + b on ground samples.
+      let a = 0.35, b = 1 / 60;
+      if (disp) {
+        const S = [];
+        const u0 = pano ? 0 : 0.2, u1 = pano ? 1 : 0.8, v0 = pano ? 0.6 : 0.62, v1 = pano ? 0.8 : 0.97;
+        for (let vi = 0; vi < 14; vi++) for (let ui = 0; ui < (pano ? 48 : 16); ui++) {
+          const u = u0 + (u1 - u0) * (ui + 0.5) / (pano ? 48 : 16), v = v0 + (v1 - v0) * (vi + 0.5) / 14;
+          const rc = ray(u, v), rw = camToWorld(R, rc); if (rw[2] > -0.08) continue;
+          const lam = H / -rw[2]; if (lam > 40) continue;
+          S.push([dAt(u, v), pano ? 1 / lam : 1 / (lam * rc[2])]);   // pinhole: model gives inverse depth along the optical axis
+        }
+        let pts = S;
+        for (let it = 0; it < 3 && pts.length >= 12; it++) {
+          let sx = 0, sy = 0, sxx = 0, sxy = 0; const n = pts.length;
+          for (const [x, y] of pts) { sx += x; sy += y; sxx += x * x; sxy += x * y; }
+          const den = n * sxx - sx * sx; if (Math.abs(den) < 1e-9) break;
+          const A = (n * sxy - sx * sy) / den, B = (sy - A * sx) / n;
+          if (!(A > 0.02)) break;
+          a = A; b = Math.max(1 / 400, B);
+          const res = pts.map(([x, y]) => Math.abs(a * x + b - y)), med = [...res].sort((p, q) => p - q)[res.length >> 1];
+          pts = pts.filter((_, k) => res[k] <= 2.5 * med + 1e-4);
+        }
+      }
+      const rangeAt = (u, v, rc, rw) => {
+        if (!disp) { if (rw[2] < -0.05) return Math.min(MAX_RANGE, H / -rw[2]); return 35; }   // flat ground + backdrop
+        const z = 1 / Math.max(1 / MAX_RANGE, a * dAt(u, v) + b);
+        return Math.min(MAX_RANGE, pano ? z : z / Math.max(0.2, rc[2]));
+      };
+
+      // grid → world positions
+      const GX = pano ? (this.mobile ? 160 : 224) : (this.mobile ? 112 : 144), GY = Math.round(GX / (pano ? 2 : aspect));
+      const pos = new Float32Array((GX + 1) * (GY + 1) * 3), uv = new Float32Array((GX + 1) * (GY + 1) * 2), rng = new Float32Array((GX + 1) * (GY + 1));
+      let p = 0;
+      for (let y = 0; y <= GY; y++) for (let x = 0; x <= GX; x++, p++) {
+        const u = x / GX, v = y / GY, rc = ray(u, v), rw = camToWorld(R, rc);
+        let r = rangeAt(u, v, rc, rw);
+        rng[p] = r;
+        pos[p * 3] = C[0] + rw[0] * r; pos[p * 3 + 1] = C[1] + rw[1] * r; pos[p * 3 + 2] = C[2] + rw[2] * r;
+        uv[p * 2] = u; uv[p * 2 + 1] = 1 - v;
+      }
+      // triangles, skipping "rubber sheets" across depth edges and the camera-car at the nadir
+      const idx = [];
+      const ok = (q) => { let mn = 1e9, mx = 0; for (const k of q) { mn = Math.min(mn, rng[k]); mx = Math.max(mx, rng[k]); } return mx / mn < (mx > 60 ? 1.6 : 1.25); };
+      for (let y = 0; y < GY; y++) {
+        if (pano && y / GY > 0.88) continue;
+        for (let x = 0; x < GX; x++) {
+          const i0 = y * (GX + 1) + x, i1 = i0 + 1, i2 = i0 + GX + 1, i3 = i2 + 1;
+          if (ok([i0, i1, i2])) idx.push(i0, i2, i1);
+          if (ok([i1, i2, i3])) idx.push(i1, i2, i3);
+        }
+      }
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+      geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+      geo.setIndex(idx.length > 65535 ? new THREE.Uint32BufferAttribute(idx, 1) : new THREE.Uint16BufferAttribute(idx, 1));
+      const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace; tex.minFilter = THREE.LinearFilter; tex.generateMipmaps = false;
+      if (pano) { tex.wrapS = THREE.RepeatWrapping; }
+      const mat = new THREE.MeshBasicMaterial({ map: tex, side: THREE.DoubleSide, polygonOffset: true, fog: true });
+      const fadeMat = new THREE.MeshBasicMaterial({ map: tex, side: THREE.DoubleSide, transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -400, fog: true });
+      const mesh = new THREE.Mesh(geo, mat); mesh.frustumCulled = false;
+      this.scene.add(mesh);
+      const fwd = camToWorld(R, [0, 0, 1]);
+      this.frames.set(i, { i, f, mesh, mat, fadeMat, tex, C, pano, head: (Math.atan2(fwd[0], fwd[1]) / D2R + 360) % 360, depth: !!disp });
+    } catch (e) { this.track[i].bad = true; if (this.next === i) this.next = -1; }
+    finally { this.inflight.delete(i); }
+  }
+  _dispose(fr) { this.scene.remove(fr.mesh); fr.mesh.geometry.dispose(); fr.mat.dispose(); fr.fadeMat.dispose(); fr.tex.dispose(); }
+  _clearFrames() { for (const f of this.frames.values()) this._dispose(f); this.frames.clear(); }
+
+  /* ---------- control ---------- */
+  play() { this.playing = true; }
+  stop() { this.playing = false; }
+  setSpeed(kmh) { this.speed = kmh; }
+  setTravel(key) { this.travel = TRAVEL[key] || TRAVEL.car; this._resize(); }
+  look(dy, dp) { this.yaw = ((this.yaw + dy + 540) % 360) - 180; this.pitch = Math.max(-40, Math.min(40, this.pitch - dp)); }   // dp>0 = look down (same as glide)
+  _bindLook() {
+    let id = null, x = 0, y = 0, lastTap = 0; const el = this.canvas;
+    el.addEventListener('pointerdown', e => { id = e.pointerId; x = e.clientX; y = e.clientY; el.setPointerCapture(id);
+      const now = performance.now(); if (now - lastTap < 300) { this.yaw = 0; this.pitch = 0; } lastTap = now; });
+    el.addEventListener('pointermove', e => { if (e.pointerId !== id) return; const k = 90 / el.clientWidth; this.look((e.clientX - x) * k, (e.clientY - y) * k); x = e.clientX; y = e.clientY; });
+    el.addEventListener('pointerup', () => id = null); el.addEventListener('pointercancel', () => id = null);
+  }
+  _resize() {
+    const w = this.canvas.clientWidth || 1, h = this.canvas.clientHeight || 1;
+    this.renderer.setSize(w, h, false); this.cam.aspect = w / h;
+    const hf = 75 * this.travel.cam.fov / 0.86;                       // horizontal field of view per travel mode
+    this.cam.fov = Math.min(80, 2 * Math.atan(Math.tan(hf * D2R / 2) / this.cam.aspect) / D2R);
+    this.cam.updateProjectionMatrix();
+  }
+
+  /* ---------- frame loop ---------- */
+  _loop(now) {
+    if (!this.running) return;
+    const dt = Math.min(0.1, (now - this._last) / 1000); this._last = now;
+    const A = this.frames.get(this.cur), B = this.next >= 0 ? this.frames.get(this.next) : null;
+    let waiting = false;
+    if (this.playing && A) {
+      if (B) {
+        const dist = Math.max(0.5, Math.hypot(B.C[0] - A.C[0], B.C[1] - A.C[1]));
+        this.t += dt * (this.speed / 3.6) / dist; this._dist = dist; this._dur = dist / Math.max(0.3, this.speed / 3.6);
+      } else {
+        waiting = true; this.t = Math.min(0.5, this.t + dt * 0.05);
+        if (this.next < 0 && !this.inflight.size && !this._pumping) {
+          if (!this._plan().length && this.cur >= this.track.length - 2) { this.playing = false; this.onEnd && this.onEnd(); } else this._pump();
+        }
+      }
+      if (this.t >= 1 && B) { this.t -= 1; this.cur = this.next; this.next = -1; this.onFrame && this.onFrame(B.f, { dist: this._dist, dur: this._dur }); this._pump(); }
+    } else if (!A) { waiting = true; if (!this.inflight.size && !this._pumping) this._pump(); }
+    this._msg(waiting && this.playing ? 'Building 3D…' : (!A ? 'Loading imagery…' : ''));
+
+    if (A) {
+      // camera position: along the path between photo positions
+      const P = B ? A.C.map((v, k) => v + (B.C[k] - v) * this.t) : A.C;
+      const travelHead = B && Math.hypot(B.C[0] - A.C[0], B.C[1] - A.C[1]) > 0.5 ? (Math.atan2(B.C[0] - A.C[0], B.C[1] - A.C[1]) / D2R + 360) % 360 : (this.hView ?? A.head);
+      if (this.hView == null) this.hView = A.pano ? travelHead : A.head;
+      this.hView = (this.hView + sd(travelHead, this.hView) * Math.min(1, dt * 2) + 360) % 360;
+
+      // body motion per travel mode
+      const c = this.travel.cam, moving = this.playing && !waiting ? 1 : 0;
+      const turn = this._prevView == null ? 0 : sd(this.hView, this._prevView) / Math.max(dt, 1e-3); this._prevView = this.hView;
+      this.phase += dt * c.bobHz * 2 * Math.PI * moving;
+      this.leanNow += (Math.max(-9, Math.min(9, turn * c.lean)) * moving - this.leanNow) * Math.min(1, dt * 2.5);
+      const bob = c.bob * 3 * Math.abs(Math.sin(this.phase)) * moving + (Math.random() - 0.5) * c.shake * 3 * moving;
+
+      const h = (this.hView + this.yaw) * D2R, pt = this.pitch * D2R;
+      const dir = new THREE.Vector3(Math.sin(h) * Math.cos(pt), Math.cos(h) * Math.cos(pt), Math.sin(pt));
+      const roll = (c.roll * Math.sin(this.phase) * moving - this.leanNow) * D2R;
+      this.cam.up.set(Math.cos(h) * Math.sin(roll), -Math.sin(h) * Math.sin(roll), Math.cos(roll));
+      this.cam.position.set(P[0], P[1], P[2] + bob);
+      this.cam.lookAt(P[0] + dir.x, P[1] + dir.y, P[2] + bob + dir.z);
+
+      // which photo textures win where they overlap: nearest photo the camera is heading towards
+      const ranked = [...this.frames.values()].map(fr => {
+        const dx = fr.C[0] - P[0], dy = fr.C[1] - P[1], d = Math.hypot(dx, dy);
+        const ahead = (dx * dir.x + dy * dir.y) / (d || 1);
+        return { fr, score: d + (ahead < -0.2 && d > 1.5 ? 6 : 0) + (fr.pano ? 0 : 2 * (1 - Math.max(0, Math.cos(sd(fr.head, this.hView + this.yaw) * D2R)))) * 4 };
+      }).sort((p, q) => p.score - q.score);
+      ranked.forEach((r, k) => { r.fr.mat.polygonOffsetFactor = -1; r.fr.mat.polygonOffsetUnits = -(ranked.length - k) * 60; r.fr.mesh.renderOrder = k; r.fr.mesh.material = r.fr.mat; r.fr.mesh.visible = true; });
+      const best = ranked[0] && ranked[0].fr;
+      if (best && this.best && best !== this.best && this.frames.has(this.best.i)) this.fade = { fr: this.best, a: 1 };
+      this.best = best;
+      const r = this.renderer; r.autoClear = true; r.render(this.scene, this.cam);
+      // short cross-fade from the previous best photo so texture switches don't pop
+      if (this.fade && this.frames.has(this.fade.fr.i)) {
+        this.fade.a -= dt / 0.35;
+        if (this.fade.a > 0) {
+          for (const fr of this.frames.values()) fr.mesh.visible = fr === this.fade.fr;
+          this.fade.fr.mesh.material = this.fade.fr.fadeMat; this.fade.fr.fadeMat.opacity = this.fade.a;
+          r.autoClear = false; r.render(this.scene, this.cam); r.autoClear = true;
+          this.fade.fr.mesh.material = this.fade.fr.mat;
+          for (const fr of this.frames.values()) fr.mesh.visible = true;
+        } else this.fade = null;
+      } else this.fade = null;
+    } else { this.renderer.render(this.scene, this.cam); }
+    requestAnimationFrame(t => this._loop(t));
+  }
+  _msg(s) { if (this._lastMsg === s) return; this._lastMsg = s; this.msgEl.textContent = s; this.msgEl.style.display = s ? 'block' : 'none'; }
+  pause() { this.running = false; this.playing = false; }
+  resume() { if (!this.running) { this.running = true; this._last = performance.now(); requestAnimationFrame(t => this._loop(t)); } }
+  dispose() { this.pause(); this._clearFrames(); this.worker.terminate(); this._ro.disconnect(); this.renderer.dispose(); }
+}

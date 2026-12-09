@@ -20,7 +20,7 @@ export function bboxAround(p, meters) {
 
 /* ---------------- Mapillary Graph API ---------------- */
 const G = 'https://graph.mapillary.com';
-export const FRAME_FIELDS = 'id,computed_geometry,geometry,computed_compass_angle,compass_angle,is_pano,thumb_1024_url,thumb_2048_url,sequence,captured_at';
+export const FRAME_FIELDS = 'id,computed_geometry,geometry,computed_compass_angle,compass_angle,is_pano,thumb_1024_url,thumb_2048_url,sequence,captured_at,computed_rotation,camera_parameters,camera_type';
 
 export class Mly {
   constructor(token) { this.token = token; }
@@ -87,6 +87,7 @@ export function toFrame(x) {
     compass: x.computed_compass_angle ?? x.compass_angle ?? 0,
     url: x.is_pano ? (x.thumb_2048_url || x.thumb_1024_url) : (x.thumb_1024_url || x.thumb_2048_url),
     seq: x.sequence, t: x.captured_at,
+    rot: x.computed_rotation || null, cp: x.camera_parameters || null, camType: x.camera_type || (x.is_pano ? 'spherical' : 'perspective'),
   };
 }
 

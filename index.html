@@ -13,7 +13,7 @@
 </head>
 <body>
 <div id="mly"></div>
-<div id="glide"><canvas id="glideCanvas"></canvas><div id="glideMsg"></div></div>
+<div id="glide"><canvas id="glideCanvas"></canvas><canvas id="worldCanvas"></canvas><div id="glideMsg"></div></div>
 
 <!-- view overlays per travel mode (decorative, click-through) -->
 <div id="cockpit" aria-hidden="true">
@@ -64,6 +64,7 @@
     <button id="go">Go</button>
     <button id="routeBtn" title="Route A → B">Route</button>
     <button id="rnd" title="Random city">Rnd</button>
+    <button id="r3dBtn" class="on" title="AI Drive renderer: 3D world or 2.5D glide">3D</button>
     <button id="panoBtn" class="on" title="Prefer 360° imagery">360°</button>
     <button id="preBtn" class="on" title="Preload 500 m">500 m</button>
     <button id="mapBtn" title="Minimap">Map</button>

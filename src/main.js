@@ -7,6 +7,7 @@ import { Capacitor } from '@capacitor/core';
 import { KeepAwake } from '@capacitor-community/keep-awake';
 import { Mly, hav, brg, bboxAround, geocode, route, matchRoute } from './geo.js';
 import { AIDrive } from './glide.js';
+import { World3D } from './world.js';
 import { TRAVEL, captureClass, CAPTURE_LABEL } from './travel.js';
 
 const $ = id => document.getElementById(id);
@@ -28,6 +29,7 @@ let auto = false, dirFwd = true, level = 4, busy = false;
 let prefPano = store.get('sd_pano') !== '0';
 let planned = null;            // { track, coverage, dist }
 let classicTimer = null;
+let render3d = store.get('sd_render') !== 'glide';
 let travel = TRAVEL[store.get('sd_travel')] ? store.get('sd_travel') : 'car';
 const T = () => TRAVEL[travel];
 let prevCap = null;   // last frame seen, for capture-speed estimate
@@ -201,8 +203,10 @@ function pump() {
 /* ================= AI DRIVE ================= */
 function ensureAI() {
   if (ai) return ai;
-  ai = new AIDrive({
-    canvas: $('glideCanvas'), msg: $('glideMsg'), mly, mobile: MOBILE,
+  document.body.classList.toggle('world', render3d);
+  const Renderer = render3d ? World3D : AIDrive;
+  ai = new Renderer({
+    canvas: $(render3d ? 'worldCanvas' : 'glideCanvas'), msg: $('glideMsg'), mly, mobile: MOBILE,
     onFrame: (f, info) => { setKind(f.pano); onPosition(f, info); },
     onStatus: (s, on) => { const el = $('ai'); el.textContent = s; el.classList.toggle('on', on); },
     onEnd: () => { auto = false; ui(); setAwake(false); toast('End of available imagery on this road.', 3500); },
@@ -340,6 +344,7 @@ document.addEventListener('keydown', e => {
     case 'e': mode === 'explore' && withPause([ND.TurnRight, ND.StepRight]); break;
     case 'c': if (mode === 'ai' && ai) { ai.yaw = ai.pitch = 0; } else viewer && viewer.setCenter([.5, .5]); break;
     case 'i': setMode(mode === 'ai' ? 'explore' : 'ai'); break;
+    case 'g': toggle3d(); break;
     case '1': setTravel('walk'); break;
     case '2': setTravel('bike'); break;
     case '3': setTravel('car'); break;
@@ -360,6 +365,16 @@ $('fwd').onclick = () => move(FWD()); $('back').onclick = () => move(BWD());
 $('rev').onclick = flipDir;
 $('spd').oninput = e => setLevel(+e.target.value);
 $('mapBtn').onclick = () => $('map').classList.toggle('hide');
+$('r3dBtn').onclick = () => toggle3d();
+function toggle3d() {
+  render3d = !render3d; store.set('sd_render', render3d ? 'world' : 'glide');
+  $('r3dBtn').classList.toggle('on', render3d); $('r3dBtn').textContent = render3d ? '3D' : 'Glide';
+  toast(render3d ? '3D world: objects stay in place' : '2.5D glide');
+  if (!ai) return;
+  const rest = ai.track.slice(ai.cur), label = ai.dirLabel, wasAuto = auto;
+  ai.dispose(); ai = null;
+  if (mode === 'ai') { ensureAI().resume(); if (rest.length) { ai.setTrack(rest, label); if (wasAuto) ai.play(); } }
+}
 $('panoBtn').onclick = () => { prefPano = !prefPano; store.set('sd_pano', prefPano ? '1' : '0'); ui(); toast(prefPano ? 'Preferring 360° imagery' : 'Using any imagery'); };
 $('preBtn').onclick = () => { preOn = !preOn; store.set('sd_pre', preOn ? '1' : '0'); ui(); if (!preOn) { preQ = []; updPre(); } else { preCenter = null; lastPos && preload(lastPos); } };
 document.querySelectorAll('#modeSeg button').forEach(b => b.onclick = () => setMode(b.dataset.mode));
@@ -381,4 +396,5 @@ $('tokGo').onclick = () => { const v = $('tokIn').value.trim(); if (!/^MLY\|/.te
 { const sm = store.get('sd_min'); if (sm === '1' || (sm === null && MOBILE)) { document.body.classList.add('min'); $('minBtn').textContent = '+'; } }
 document.addEventListener('visibilitychange', () => { if (document.hidden) stopAll(); });
 setTravel(travel); setLevel(level); ui(); updPre();
+$('r3dBtn').classList.toggle('on', render3d); $('r3dBtn').textContent = render3d ? '3D' : 'Glide';
 if (!NATIVE && 'serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('./sw.js').catch(() => {});

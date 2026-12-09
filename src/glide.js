@@ -297,5 +297,6 @@ export class AIDrive {
   }
   _msg(s) { if (this._lastMsg === s) return; this._lastMsg = s; this.msgEl.textContent = s; this.msgEl.style.display = s ? 'block' : 'none'; }
   pause() { this.running = false; this.playing = false; }
+  dispose() { this.pause(); this._clearFrames(); this.worker.terminate(); this.renderer.dispose(); }
   resume() { if (!this.running) { this.running = true; this._last = performance.now(); requestAnimationFrame(t => this._loop(t)); } }
 }
