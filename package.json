@@ -1,0 +1,27 @@
+{
+  "name": "streetdrive",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host",
+    "build": "vite build",
+    "sync": "vite build && npx cap sync",
+    "android": "vite build && npx cap sync android && npx cap open android",
+    "ios": "vite build && npx cap sync ios && npx cap open ios"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^9.1.1",
+    "vite": "^8.4.2"
+  },
+  "dependencies": {
+    "@capacitor-community/keep-awake": "^8.0.1",
+    "@capacitor/android": "^9.1.1",
+    "@capacitor/core": "^9.1.1",
+    "@capacitor/ios": "^9.1.1",
+    "@huggingface/transformers": "^4.3.2",
+    "leaflet": "^1.9.4",
+    "mapillary-js": "^4.1.2",
+    "three": "^0.187.0"
+  }
+}

@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="theme-color" content="#0b0c0e">
+<title>StreetDrive</title>
+<link rel="manifest" href="./manifest.webmanifest">
+<link rel="icon" href="./icon-192.png">
+<link rel="apple-touch-icon" href="./icon-192.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+</head>
+<body>
+<div id="mly"></div>
+<div id="glide"><canvas id="glideCanvas"></canvas><div id="glideMsg"></div></div>
+
+<div id="top" class="hud">
+  <div class="row">
+    <div class="seg keep" id="modeSeg">
+      <button data-mode="explore" class="on">Explore</button>
+      <button data-mode="ai">AI Drive</button>
+    </div>
+    <span class="grow"></span>
+    <button id="routeBtn" title="Route A → B">Route</button>
+    <button id="minBtn" class="keep ico" title="Minimise panels">–</button>
+    <button id="cleanBtn" class="keep ico" title="Full view">⛶</button>
+  </div>
+  <div class="row" id="searchRow">
+    <input id="q" placeholder="Search place or lat, lng" enterkeyhint="go">
+    <button id="go">Go</button>
+    <button id="rnd" title="Random city">Rnd</button>
+    <button id="panoBtn" class="on" title="Prefer 360° imagery">360°</button>
+    <button id="preBtn" class="on" title="Preload 500 m">500 m</button>
+    <button id="mapBtn" title="Minimap">Map</button>
+  </div>
+</div>
+
+<div id="routePanel" class="hud hide">
+  <div class="rp-h"><b>Route drive</b><button id="rpClose" class="ico">×</button></div>
+  <input id="rFrom" placeholder="From (blank = current position)">
+  <input id="rTo" placeholder="To — e.g. Shillong, or lat, lng">
+  <button id="rPlan" class="on">Plan route</button>
+  <div id="rInfo"></div>
+  <div class="row"><button id="rAi" disabled>Drive (AI)</button><button id="rClassic" disabled>Drive (classic)</button></div>
+</div>
+
+<div id="gauge" class="hud">
+  <div id="kmh">0<small>km/h</small></div>
+  <span id="mode">MANUAL</span><span id="kind">—</span>
+  <div id="ai">AI: —</div>
+  <div id="pre">Preload: —</div>
+  <div id="meta">—</div>
+</div>
+
+<div id="map" class="hud"></div>
+
+<div id="bar" class="hud">
+  <button id="back" title="Step back">◀</button>
+  <button id="play" class="keep" title="Auto-drive">▶</button>
+  <button id="pedal" class="keep" title="Hold to drive">HOLD</button>
+  <button id="fwd" title="Step forward">▶|</button>
+  <label class="keep spd"><input id="spd" type="range" min="1" max="10" value="4"></label>
+  <span id="lvl" class="keep">4</span>
+  <button id="rev" title="Reverse direction">⇄</button>
+</div>
+
+<button id="restore" class="hud">Show controls</button>
+<div id="toast" class="hud"></div>
+
+<div id="tok">
+  <div class="card">
+    <h1>StreetDrive</h1>
+    <p>Drive anywhere on free, open street imagery. Paste your free Mapillary <b>Client Token</b> (starts with <code>MLY|</code>).</p>
+    <p>Get one at mapillary.com/dashboard/developers → Register application → copy "Client Token".</p>
+    <input id="tokIn" placeholder="MLY|1234567890|abcdef…" autocomplete="off" autocapitalize="off" spellcheck="false">
+    <button id="tokGo" class="on">Start driving</button>
+  </div>
+</div>
+<script type="module" src="/src/main.js"></script>
+</body>
+</html>

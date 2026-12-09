@@ -1,0 +1,8 @@
+{
+  "appId": "app.streetdrive.pilot",
+  "appName": "StreetDrive",
+  "webDir": "dist",
+  "backgroundColor": "#0b0c0e",
+  "android": { "allowMixedContent": false },
+  "ios": { "contentInset": "never" }
+}
