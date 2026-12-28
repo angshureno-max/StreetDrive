@@ -12,21 +12,22 @@ const MODELS = [['en970/depth-anything-v3-small-onnx', 'DA3'], ['onnx-community/
 let votes = 0, nVotes = 0, decided = null;
 let est = null, backend = 'none', loading = null;
 
-async function load() {
+async function load(noDA3) {
   const tries = [];
   if (self.navigator && navigator.gpu) tries.push({ device: 'webgpu', dtype: 'fp16' }, { device: 'webgpu', dtype: 'fp32' });
   tries.push({ device: 'wasm', dtype: 'q8' }, { device: 'wasm', dtype: 'fp32' });
   let lastErr;
   // DA3 Small ships as fp32 with external weights (~100 MB, cached): GPU devices only; CPU-only phones use quantised DA2
   const plan = [];
-  if (self.navigator && navigator.gpu) plan.push([MODELS[0][0], MODELS[0][1], { device: 'webgpu', dtype: 'fp16' }]);
-  plan.push([MODELS[0][0], MODELS[0][1], { device: 'wasm', dtype: 'q8' }]);
+  // DA3 only on GPU (too slow on CPU); the main thread restarts this worker without it if it fails
+  if (!noDA3 && self.navigator && navigator.gpu) plan.push([MODELS[0][0], MODELS[0][1], { device: 'webgpu', dtype: 'fp16' }]);
   for (const t of tries) plan.push([MODELS[1][0], MODELS[1][1], t]);
   for (const [MODEL, name, t] of plan) {
     try {
       if (name === 'DA3') {                       // this build ships no preprocessor config: run the model directly
         est = await manualDepth(MODEL, t);
         backend = name + ' ' + t.device + '/' + t.dtype;
+        await est(new RawImage(new Uint8ClampedArray(518 * 392 * 4).fill(128), 518, 392, 4));   // full-size test
         await est(new RawImage(new Uint8ClampedArray(64 * 48 * 4).fill(128), 64, 48, 4));
         postMessage({ type: 'ready', backend });
         return;
@@ -72,7 +73,7 @@ async function manualDepth(id, t) {
 }
 
 self.onmessage = ({ data }) => {
-  if (data.type === 'init') { loading = loading || load(); return; }
+  if (data.type === 'init') { loading = loading || load(!!data.noDA3); return; }
   if (data.type === 'depth') queue = queue.then(() => handle(data)).catch(() => {});
 };
 async function handle(data) {

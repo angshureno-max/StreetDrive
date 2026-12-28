@@ -74,9 +74,7 @@ export class World3D {
     // near plane 1.2 m: never fly through stray geometry right at the lens
     this.cam = new THREE.PerspectiveCamera(70, 1, 1.2, 400); this.cam.up.set(0, 0, 1);
 
-    this.worker = new Worker(new URL('./depth.worker.js', import.meta.url), { type: 'module' });
-    this.worker.onmessage = e => this._onWorker(e.data);
-    this.worker.postMessage({ type: 'init' });
+    this.depthNotes = []; this._startDepth();
     this.onStatus && this.onStatus('AI: downloading depth model…', false);
     // gap filling (MI-GAN inpainting), on by default where it is fast enough
     this.fillOn = true; this.fillBackend = 'loading'; this.fillWait = new Map(); this.fillId = 0;
@@ -94,8 +92,21 @@ export class World3D {
   }
 
   /* ---------- AI depth worker ---------- */
+  // DA3 is tried in its own worker; a WebGPU failure poisons that worker's GPU device,
+  // so on failure the worker is replaced and DA2 loads in a clean one (remembered per device)
+  _startDepth() {
+    let noDA3 = false; try { noDA3 = localStorage.getItem('sd_da3') === 'bad'; } catch (e) {}
+    this.worker = new Worker(new URL('./depth.worker.js', import.meta.url), { type: 'module' });
+    this.worker.onmessage = e => this._onWorker(e.data);
+    this.worker.postMessage({ type: 'init', noDA3 });
+  }
   _onWorker(m) {
     const st = (s, on) => this.onStatus && this.onStatus(s, on);
+    if (m.type === 'note') {
+      this.depthNotes.push(m.msg);
+      if (/^DA3/.test(m.msg)) { try { localStorage.setItem('sd_da3', 'bad'); } catch (e) {} this.worker.terminate(); this._startDepth(); }
+      return;
+    }
     if (m.type === 'progress') st(m.pct >= 0.999 ? 'AI: preparing model (first run ~30 s)…' : `AI: downloading model ${Math.round(m.pct * 100)}%`, false);
     else if (m.type === 'ready') { this.backend = m.backend; st('3D world · ' + m.backend.replace('/', ' · '), true); }
     else if (m.type === 'failed') { this.backend = 'off'; this.aiOn = false; st('3D world · AI unavailable (flat model)', false); for (const r of this.depthWait.values()) r(null); this.depthWait.clear(); }
