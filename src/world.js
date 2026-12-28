@@ -436,12 +436,14 @@ export class World3D {
         const cx = (pos[i0 * 3] + pos[i1 * 3] + pos[i2 * 3]) / 3 - C[0], cy = (pos[i0 * 3 + 1] + pos[i1 * 3 + 1] + pos[i2 * 3 + 1]) / 3 - C[1], cz = (pos[i0 * 3 + 2] + pos[i1 * 3 + 2] + pos[i2 * 3 + 2]) / 3 - C[2];
         return Math.abs((nx * cx + ny * cy + nz * cz) / nl / (Math.hypot(cx, cy, cz) || 1)) > 0.035;
       };
+      const idxIns = [];
       for (let y = 0; y < GY; y++) {
         if (pano && y / GY > 0.76) continue;          // 360° nadir = the camera carrier; neighbouring photos cover that road
         for (let x = 0; x < GX; x++) {
           const i0 = y * (GX + 1) + x, i1 = i0 + 1, i2 = i0 + GX + 1, i3 = i2 + 1;
-          if (ok([i0, i1, i2])) idx.push(i0, i2, i1);
-          if (ok([i1, i2, i3])) idx.push(i1, i2, i3);
+          const nearQ = q => rng[q[0]] < 45 && rng[q[1]] < 45 && rng[q[2]] < 45;   // Inspect view: no far shells / sky rays
+          if (ok([i0, i1, i2])) { idx.push(i0, i2, i1); if (nearQ([i0, i1, i2])) idxIns.push(i0, i2, i1); }
+          if (ok([i1, i2, i3])) { idx.push(i1, i2, i3); if (nearQ([i1, i2, i3])) idxIns.push(i1, i2, i3); }
           if (okFull([i0, i1, i2])) idxFull.push(i0, i2, i1);
           if (okFull([i1, i2, i3])) idxFull.push(i1, i2, i3);
         }
@@ -449,7 +451,7 @@ export class World3D {
       const posA = new THREE.BufferAttribute(pos, 3), uvA = new THREE.BufferAttribute(uv, 2);
       const mk = ix => { const g = new THREE.BufferGeometry(); g.setAttribute('position', posA); g.setAttribute('uv', uvA);
         g.setIndex(ix.length > 65535 ? new THREE.Uint32BufferAttribute(ix, 1) : new THREE.Uint16BufferAttribute(ix, 1)); return g; };
-      const geo = mk(idx), geoFull = mk(idxFull);
+      const geo = mk(idx), geoFull = mk(idxFull), geoIns = mk(idxIns);
       const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace; tex.minFilter = THREE.LinearFilter; tex.generateMipmaps = false;
       if (pano) { tex.wrapS = THREE.RepeatWrapping; }
       const mat = new THREE.MeshBasicMaterial({ map: tex, side: THREE.DoubleSide, polygonOffset: true, fog: true });
@@ -489,11 +491,11 @@ export class World3D {
         } catch (e) {}
       }
       const fwd = camToWorld(R, [0, 0, 1]);
-      this.frames.set(i, { i, f, mesh, mat, tex, C, pano, geoCut: geo, geoFull, bgMeshes, R, camType: f.camType, cp: f.cp, aspect, head: (Math.atan2(fwd[0], fwd[1]) / D2R + 360) % 360, depth: views.length > 0 });
+      this.frames.set(i, { i, f, mesh, mat, tex, C, pano, geoCut: geo, geoFull, geoIns, bgMeshes, R, camType: f.camType, cp: f.cp, aspect, head: (Math.atan2(fwd[0], fwd[1]) / D2R + 360) % 360, depth: views.length > 0 });
     } catch (e) { this.track[i].bad = true; if (this.next === i) this.next = -1; }
     finally { this.inflight.delete(i); }
   }
-  _dispose(fr) { this.scene.remove(fr.mesh); fr.geoCut.dispose(); fr.geoFull.dispose(); fr.mat.dispose(); fr.tex.dispose();
+  _dispose(fr) { this.scene.remove(fr.mesh); fr.geoCut.dispose(); fr.geoFull.dispose(); fr.geoIns && fr.geoIns.dispose(); fr.mat.dispose(); fr.tex.dispose();
     for (const b of fr.bgMeshes || []) { this.scene.remove(b); b.geometry.dispose(); b.material.map.dispose(); b.material.dispose(); } }
   _clearFrames() { for (const f of this.frames.values()) this._dispose(f); this.frames.clear(); }
 
@@ -552,7 +554,7 @@ export class World3D {
     if (A && this.inspect) {
       this.orbit.update();
       const ranked = [...this.frames.values()].sort((p, q) => Math.hypot(p.C[0] - this.orbit.target.x, p.C[1] - this.orbit.target.y) - Math.hypot(q.C[0] - this.orbit.target.x, q.C[1] - this.orbit.target.y));
-      ranked.forEach((fr, k) => { fr.mesh.visible = true; fr.mesh.geometry = fr.geoCut; fr.mat.stencilWrite = false; for (const b of fr.bgMeshes || []) b.visible = false; fr.mesh.renderOrder = k; });
+      ranked.forEach((fr, k) => { fr.mesh.visible = true; fr.mesh.geometry = fr.geoIns || fr.geoCut; fr.mat.stencilWrite = false; for (const b of fr.bgMeshes || []) b.visible = false; fr.mesh.renderOrder = k; });
       if (this.repairOn) { this.proxy.ensure(A.f.lat, A.f.lng); this.proxy.paint(ranked[0]); this.proxy.setVisible(true); }
       this.renderer.render(this.scene, this.cam);
       requestAnimationFrame(t => this._loop(t)); return;
