@@ -1,6 +1,6 @@
 // On-device monocular depth: Depth Anything V2 Small via Transformers.js.
 // Tries WebGPU (fast) first, then falls back to WASM/CPU (quantised q8).
-import { pipeline, env, RawImage } from '@huggingface/transformers';
+import { pipeline, env, RawImage, AutoModelForDepthEstimation, Tensor } from '@huggingface/transformers';
 
 env.allowLocalModels = false;
 env.useBrowserCache = true;          // model downloads once (~25–50 MB), then cached on the phone
@@ -24,6 +24,13 @@ async function load() {
   for (const t of tries) plan.push([MODELS[1][0], MODELS[1][1], t]);
   for (const [MODEL, name, t] of plan) {
     try {
+      if (name === 'DA3') {                       // this build ships no preprocessor config: run the model directly
+        est = await manualDepth(MODEL, t);
+        backend = name + ' ' + t.device + '/' + t.dtype;
+        await est(new RawImage(new Uint8ClampedArray(64 * 48 * 4).fill(128), 64, 48, 4));
+        postMessage({ type: 'ready', backend });
+        return;
+      }
       est = await pipeline('depth-estimation', MODEL, {
         ...t,
         progress_callback: p => { if (p.status === 'progress' && p.total) postMessage({ type: 'progress', file: p.file, pct: p.loaded / p.total }); },
@@ -40,6 +47,29 @@ async function load() {
 
 // one inference at a time (WebGPU sessions don't like concurrent runs)
 let queue = Promise.resolve();
+// DA3 without a pipeline: resize to a multiple of 14 (≈504 px), ImageNet-normalise, run, resize back
+async function manualDepth(id, t) {
+  const model = await AutoModelForDepthEstimation.from_pretrained(id, {
+    ...t, progress_callback: p => { if (p.status === 'progress' && p.total) postMessage({ type: 'progress', file: p.file, pct: p.loaded / p.total }); },
+  });
+  const mean = [0.485, 0.456, 0.406], std = [0.229, 0.224, 0.225];
+  return async (img) => {
+    const s = 504 / Math.max(img.width, img.height);
+    const W = Math.max(14, Math.round(img.width * s / 14) * 14), H = Math.max(14, Math.round(img.height * s / 14) * 14);
+    const r = (await img.resize(W, H)).rgb(), d = r.data, n = W * H, px = new Float32Array(3 * n);
+    for (let i = 0; i < n; i++) for (let c = 0; c < 3; c++) px[c * n + i] = (d[i * 3 + c] / 255 - mean[c]) / std[c];
+    const out = await model({ pixel_values: new Tensor('float32', px, [1, 3, H, W]) });
+    const pd = out.predicted_depth || Object.values(out)[0];
+    const [h, w] = pd.dims.slice(-2), src = pd.data, OW = img.width, OH = img.height, res = new Float32Array(OW * OH);
+    for (let y = 0; y < OH; y++) for (let x = 0; x < OW; x++) {      // bilinear back to the view size
+      const fx = Math.min(w - 1.001, Math.max(0, (x + 0.5) * w / OW - 0.5)), fy = Math.min(h - 1.001, Math.max(0, (y + 0.5) * h / OH - 0.5));
+      const x0 = Math.floor(fx), y0 = Math.floor(fy), ax = fx - x0, ay = fy - y0;
+      res[y * OW + x] = (src[y0 * w + x0] * (1 - ax) + src[y0 * w + x0 + 1] * ax) * (1 - ay) + (src[(y0 + 1) * w + x0] * (1 - ax) + src[(y0 + 1) * w + x0 + 1] * ax) * ay;
+    }
+    return { predicted_depth: { dims: [1, OH, OW], data: res } };
+  };
+}
+
 self.onmessage = ({ data }) => {
   if (data.type === 'init') { loading = loading || load(); return; }
   if (data.type === 'depth') queue = queue.then(() => handle(data)).catch(() => {});
