@@ -6,7 +6,7 @@ env.allowLocalModels = false;
 env.useBrowserCache = true;          // model downloads once (~25–50 MB), then cached on the phone
 
 // Depth Anything 3 (newer, better) with automatic fallback to Depth Anything 2
-const MODELS = [['onnx-community/depth-anything-v3-small', 'DA3'], ['onnx-community/depth-anything-v2-small', 'DA2']];
+const MODELS = [['en970/depth-anything-v3-small-onnx', 'DA3'], ['onnx-community/depth-anything-v2-small', 'DA2']];   // DA3: single-file fp16 (51 MB) / 8-bit (28 MB) builds
 // some models output depth (far = high), others inverse depth (near = high): detect it from the
 // image itself (the road at the bottom of a street view is nearer than the top), majority over 5 images
 let votes = 0, nVotes = 0, decided = null;
@@ -19,7 +19,8 @@ async function load() {
   let lastErr;
   // DA3 Small ships as fp32 with external weights (~100 MB, cached): GPU devices only; CPU-only phones use quantised DA2
   const plan = [];
-  if (self.navigator && navigator.gpu) plan.push([MODELS[0][0], MODELS[0][1], { device: 'webgpu', dtype: 'fp32', use_external_data_format: true }]);
+  if (self.navigator && navigator.gpu) plan.push([MODELS[0][0], MODELS[0][1], { device: 'webgpu', dtype: 'fp16' }]);
+  plan.push([MODELS[0][0], MODELS[0][1], { device: 'wasm', dtype: 'q8' }]);
   for (const t of tries) plan.push([MODELS[1][0], MODELS[1][1], t]);
   for (const [MODEL, name, t] of plan) {
     try {
@@ -32,7 +33,7 @@ async function load() {
       await est(new RawImage(new Uint8ClampedArray(64 * 48 * 4).fill(128), 64, 48, 4));
       postMessage({ type: 'ready', backend });
       return;
-    } catch (e) { lastErr = e; est = null; }
+    } catch (e) { lastErr = e; est = null; postMessage({ type: 'note', msg: `${name} ${t.device}/${t.dtype} failed: ${String(e && e.message || e).slice(0, 160)}` }); }
   }
   postMessage({ type: 'failed', error: String(lastErr && lastErr.message || lastErr) });
 }

@@ -65,6 +65,8 @@
     <button id="routeBtn" title="Route A → B">Route</button>
     <button id="rnd" title="Random city">Rnd</button>
     <button id="r3dBtn" class="on" title="AI Drive renderer: 3D world or 2.5D glide">3D</button>
+    <button id="repairBtn" class="on" title="Live repair: generate missing buildings/ground from OpenStreetMap and paint them from the photo">Repair</button>
+    <button id="inspBtn" title="Inspect: orbit view of the rebuilt 3D world">Inspect</button>
     <button id="fillBtn" class="on" title="AI gap filling: paints the background hidden behind people, poles and building edges">Fill</button>
     <button id="panoBtn" class="on" title="Prefer 360° imagery">360°</button>
     <button id="preBtn" class="on" title="Preload 500 m">500 m</button>
@@ -84,11 +86,14 @@
 
 <div id="offPanel" class="hud hide">
   <div class="rp-h"><b>Offline 3D storage</b><button id="offClose" class="ico">×</button></div>
-  <label class="chk"><input type="checkbox" id="offOn"> Save processed 3D photos permanently on this device</label>
-  <div class="row"><span>Storage limit</span><select id="offLim"><option value="500">500 MB</option><option value="1024">1 GB</option><option value="2048">2 GB</option><option value="5120">5 GB</option></select></div>
+  <label class="chk"><input type="checkbox" id="offOn"> Save every processed 3D street permanently on this device</label>
+  <div class="row"><span>Keep</span><select id="offLim"><option value="0">Forever (until I delete)</option><option value="2048">Up to 2 GB</option><option value="5120">Up to 5 GB</option><option value="10240">Up to 10 GB</option><option value="20480">Up to 20 GB</option></select></div>
+  <div class="row"><span>Look-ahead</span><select id="offAhead"><option value="200">200 m</option><option value="400">400 m</option><option value="800">800 m</option></select></div>
   <div id="offUse">—</div>
-  <button id="offClear">Delete saved photos</button>
-  <div class="note">AI Drive reuses saved photos instantly (no download, no AI work) and can drive saved streets with no internet. Oldest-used photos are removed first when the limit is reached. Explore mode always needs internet.</div>
+  <div id="offWarn" class="hide"></div>
+  <div id="offAreas"></div>
+  <button id="offClear">Delete all saved streets</button>
+  <div class="note">Saved streets reload instantly (no download, no AI work) and drive offline in AI Drive, including map data for repairs. With "Forever", nothing is deleted unless you delete it here; if the device runs out of space, saving pauses instead. Explore mode always needs internet.</div>
 </div>
 
 <div id="gauge" class="hud">

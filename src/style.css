@@ -103,3 +103,13 @@ body:not(.ai) #r3dBtn{display:none}
 #offClear.arm{background:#b3261e;border-color:#b3261e;color:#fff}
 #offBtn.on{background:#1d3a28;border-color:#2c5c3d;color:#9ff0c0;font-weight:600}
 body:not(.ai) #fillBtn,body.ai:not(.world) #fillBtn{display:none}
+
+body:not(.ai) #repairBtn,body.ai:not(.world) #repairBtn,body:not(.ai) #inspBtn,body.ai:not(.world) #inspBtn{display:none}
+#offWarn{background:#3a2a10;border:1px solid #7a5a20;color:#ffd58a;border-radius:8px;padding:8px;font-size:13px}
+#offAreas{display:flex;flex-direction:column;gap:6px;max-height:220px;overflow:auto}
+#offAreas .ar{display:flex;align-items:center;gap:8px;background:#1b1f25;border:1px solid #2c323a;border-radius:8px;padding:6px 8px;font-size:13px}
+#offAreas .ar span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#offAreas .ar small{color:var(--dim);white-space:nowrap}
+#offAreas .ar button{min-height:32px;padding:4px 9px}
+#offAreas .ar button.arm{background:#b3261e;border-color:#b3261e;color:#fff}
+#offPanel{max-height:calc(100vh - 140px);overflow:auto}

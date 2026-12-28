@@ -7,6 +7,8 @@ import { hav, toFrame } from './geo.js';
 import { TRAVEL, bodyMotion } from './travel.js';
 import { makeProject, viewsFor, viewToCam, camToView, renderView, median3, sampleDisp, backgroundLayer, flattenThin } from './views.js';
 import { offline } from './store.js';
+import { ProxyWorld } from './proxy.js';
+import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 
 const D2R = Math.PI / 180, MAX_RANGE = 150;
 const sd = (a, b) => ((a - b) % 360 + 540) % 360 - 180;
@@ -50,7 +52,7 @@ export class World3D {
   constructor({ canvas, msg, mly, onFrame, onStatus, onEnd, onNeedMore, mobile }) {
     Object.assign(this, { canvas, msgEl: msg, mly, onFrame, onStatus, onEnd, onNeedMore, mobile });
     this.ahead = mobile ? 4 : 6;            // photos built as 3D meshes on the GPU
-    this.cacheM = 200;                       // metres of road kept downloaded + depth-processed ahead
+    this.cacheM = offline.aheadM;            // metres of road kept downloaded + depth-processed ahead (200/400/800)
     this.data = new Map(); this.dataInflight = new Set(); this.cachedM = 0; this._askedMore = false;
     this.track = []; this.cur = 0; this.next = -1; this.t = 0;
     this.playing = false; this.speed = 30; this.dirLabel = '';
@@ -86,6 +88,7 @@ export class World3D {
       else if (m.type === 'inpaint') { const r = this.fillWait.get(m.id); this.fillWait.delete(m.id); if (m.ok) this.fillMs = m.ms; r && r(m.ok ? m : null); }
     };
     this.fillWorker.postMessage({ type: 'init' });
+    this.proxy = new ProxyWorld(this.scene); this.repairOn = true; this.inspect = false;   // live repair from OpenStreetMap
     this._bindLook();
     this._ro = new ResizeObserver(() => this._resize()); this._ro.observe(canvas); this._resize();
   }
@@ -169,7 +172,7 @@ export class World3D {
   setTrack(track, label) {
     this.stop(); this._clearFrames(); this.data.clear(); this.cachedM = 0;
     this.track = track; this.cur = 0; this.next = -1; this.t = 0; this.dirLabel = label || '';
-    this.yaw = 0; this.pitch = 0; this.hView = null; this.origin = null;
+    this.yaw = 0; this.pitch = 0; this.hView = null; this.origin = null; this.proxy.clear(); this.proxy.origin = null;
     this._pump();
     this.resume();
   }
@@ -198,7 +201,7 @@ export class World3D {
     }
   }
   _enu(f) {
-    if (!this.origin) this.origin = { lat: f.lat, lng: f.lng, k: Math.cos(f.lat * D2R) };
+    if (!this.origin) { this.origin = { lat: f.lat, lng: f.lng, k: Math.cos(f.lat * D2R) }; this.proxy.setOrigin(this.origin); }
     const o = this.origin;
     return [(f.lng - o.lng) * 111320 * o.k, (f.lat - o.lat) * 110574, this._camH(f)];
   }
@@ -471,7 +474,7 @@ export class World3D {
         } catch (e) {}
       }
       const fwd = camToWorld(R, [0, 0, 1]);
-      this.frames.set(i, { i, f, mesh, mat, tex, C, pano, geoCut: geo, geoFull, bgMeshes, head: (Math.atan2(fwd[0], fwd[1]) / D2R + 360) % 360, depth: views.length > 0 });
+      this.frames.set(i, { i, f, mesh, mat, tex, C, pano, geoCut: geo, geoFull, bgMeshes, R, camType: f.camType, cp: f.cp, aspect, head: (Math.atan2(fwd[0], fwd[1]) / D2R + 360) % 360, depth: views.length > 0 });
     } catch (e) { this.track[i].bad = true; if (this.next === i) this.next = -1; }
     finally { this.inflight.delete(i); }
   }
@@ -483,11 +486,22 @@ export class World3D {
   play() { this.playing = true; }
   stop() { this.playing = false; }
   setSpeed(kmh) { this.speed = kmh; }
+  setRepair(on) { this.repairOn = on; this.proxy.on = on; this.proxy.setVisible(on); }
+  setInspect(on) {   // Blender-style orbit viewport over the rebuilt world
+    this.inspect = on;
+    if (on) {
+      this.playing = false;
+      if (!this.orbit) { this.orbit = new OrbitControls(this.cam, this.canvas); this.orbit.enableDamping = true; this.orbit.maxDistance = 400; }
+      const P = this.cam.position.clone(), h = (this.hView || 0) * D2R;
+      this.orbit.target.set(P.x + Math.sin(h) * 15, P.y + Math.cos(h) * 15, 0);
+      this.cam.up.set(0, 0, 1); this.cam.position.set(P.x - Math.sin(h) * 30, P.y - Math.cos(h) * 30, 35); this.orbit.enabled = true; this.orbit.update();
+    } else if (this.orbit) { this.orbit.enabled = false; this.hView = null; }
+  }
   setTravel(key) { this.travel = TRAVEL[key] || TRAVEL.car; this._resize(); }
   look(dy, dp) { this.yaw = ((this.yaw + dy + 540) % 360) - 180; this.pitch = Math.max(-40, Math.min(40, this.pitch - dp)); }   // dp>0 = look down (same as glide)
   _bindLook() {
     let id = null, x = 0, y = 0, lastTap = 0; const el = this.canvas;
-    el.addEventListener('pointerdown', e => { id = e.pointerId; x = e.clientX; y = e.clientY; el.setPointerCapture(id);
+    el.addEventListener('pointerdown', e => { if (this.inspect) return; id = e.pointerId; x = e.clientX; y = e.clientY; el.setPointerCapture(id);
       const now = performance.now(); if (now - lastTap < 300) { this.yaw = 0; this.pitch = 0; } lastTap = now; });
     el.addEventListener('pointermove', e => { if (e.pointerId !== id) return; const k = 90 / el.clientWidth; this.look((e.clientX - x) * k, (e.clientY - y) * k); x = e.clientX; y = e.clientY; });
     el.addEventListener('pointerup', () => id = null); el.addEventListener('pointercancel', () => id = null);
@@ -520,6 +534,14 @@ export class World3D {
     } else if (!A) { waiting = true; if (!this.inflight.size && !this.dataInflight.size && !this._pumping) this._pump(); }
     this._msg(waiting && this.playing ? 'Building 3D…' : (!A ? 'Loading imagery…' : ''));
 
+    if (A && this.inspect) {
+      this.orbit.update();
+      const ranked = [...this.frames.values()].sort((p, q) => Math.hypot(p.C[0] - this.orbit.target.x, p.C[1] - this.orbit.target.y) - Math.hypot(q.C[0] - this.orbit.target.x, q.C[1] - this.orbit.target.y));
+      ranked.forEach((fr, k) => { fr.mesh.visible = true; fr.mesh.geometry = fr.geoCut; fr.mat.stencilWrite = false; for (const b of fr.bgMeshes || []) b.visible = false; fr.mesh.renderOrder = k; });
+      if (this.repairOn) { this.proxy.ensure(A.f.lat, A.f.lng); this.proxy.paint(ranked[0]); this.proxy.setVisible(true); }
+      this.renderer.render(this.scene, this.cam);
+      requestAnimationFrame(t => this._loop(t)); return;
+    }
     if (A) {
       // camera position: along the path between photo positions
       const P = B ? A.C.map((v, k) => v + (B.C[k] - v) * this.t) : A.C;
@@ -569,6 +591,8 @@ export class World3D {
           const bm = b.material; bm.stencilFunc = THREE.EqualStencilFunc; bm.stencilRef = 0; bm.stencilZPass = THREE.IncrementStencilOp; bm.stencilFail = bm.stencilZFail = THREE.KeepStencilOp;
         }
       });
+      // live repair: generated buildings + ground, painted from the best photo, fill what photos left empty
+      if (this.repairOn) { this.proxy.ensure(A.f.lat, A.f.lng); this.proxy.paint(ranked[0] && ranked[0].fr); this.proxy.setVisible(true); } else this.proxy.setVisible(false);
       this.renderer.render(this.scene, this.cam);
     } else { this.renderer.render(this.scene, this.cam); }
     requestAnimationFrame(t => this._loop(t));
@@ -577,7 +601,7 @@ export class World3D {
   debug() {
     return { cur: this.cur, next: this.next, t: +this.t.toFixed(2), track: this.track.length, plan: this._plan().length, spacing: this._spacing(),
       data: this.data.size, dataInflight: [...this.dataInflight], meshes: this.frames.size, building: [...this.inflight], depthQueue: this.depthWait.size,
-      cachedM: Math.round(this.cachedM), sfmClusters: this.sfmClusters || 0, anchoredViews: this.anchoredViews || 0, fill: this.fillOn ? this.fillBackend : 'off', fillMs: Math.round(this.fillMs || 0), bgLayers: [...this.frames.values()].reduce((n, f) => n + (f.bgMeshes ? f.bgMeshes.length : 0), 0), photoMs: Math.round(this.photoMs || 0), lastFits: this.lastFits, fromDisk: this.fromDisk || 0, msEma: Math.round(this.msEma || 0), timeouts: this.timeouts || 0, askedMore: this._askedMore, pumping: !!this._pumping };
+      cachedM: Math.round(this.cachedM), cacheM: this.cacheM, osmBuildings: this.proxy.buildings, osmTiles: this.proxy.tiles.size, sfmClusters: this.sfmClusters || 0, anchoredViews: this.anchoredViews || 0, fill: this.fillOn ? this.fillBackend : 'off', fillMs: Math.round(this.fillMs || 0), bgLayers: [...this.frames.values()].reduce((n, f) => n + (f.bgMeshes ? f.bgMeshes.length : 0), 0), photoMs: Math.round(this.photoMs || 0), lastFits: this.lastFits, fromDisk: this.fromDisk || 0, msEma: Math.round(this.msEma || 0), timeouts: this.timeouts || 0, askedMore: this._askedMore, pumping: !!this._pumping };
   }
   pause() { this.running = false; this.playing = false; }
   resume() { if (!this.running) { this.running = true; this._last = performance.now(); requestAnimationFrame(t => this._loop(t)); } }

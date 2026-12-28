@@ -323,7 +323,7 @@ function ensureAI() {
       auto = false; ui(); setAwake(false); toast('End of available imagery on this road. Tap ⇄ or search somewhere new.', 3500);
     },
   });
-  ai.setSpeed(aiKmh()); ai.setTravel(travel); if (ai.setFill) ai.setFill(fillOn);
+  ai.setSpeed(aiKmh()); ai.setTravel(travel); if (ai.setFill) ai.setFill(fillOn); if (ai.setRepair) ai.setRepair(store.get('sd_repair') !== '0');
   return ai;
 }
 async function setMode(m) {
@@ -496,6 +496,12 @@ $('fillBtn').onclick = () => {
   toast(fillOn ? 'Gap filling on: hidden background is painted in (applies to newly processed photos)' : 'Gap filling off');
 };
 $('fillBtn').classList.toggle('on', fillOn);
+let repairOn = store.get('sd_repair') !== '0', inspectOn = false;
+$('repairBtn').classList.toggle('on', repairOn);
+$('repairBtn').onclick = () => { repairOn = !repairOn; store.set('sd_repair', repairOn ? '1' : '0'); $('repairBtn').classList.toggle('on', repairOn); if (ai && ai.setRepair) ai.setRepair(repairOn);
+  toast(repairOn ? 'Live repair on: missing buildings/ground generated from OpenStreetMap' : 'Live repair off'); };
+$('inspBtn').onclick = () => { if (!ai || !ai.setInspect) return; inspectOn = !inspectOn; if (inspectOn) stopAll(); ai.setInspect(inspectOn); $('inspBtn').classList.toggle('on', inspectOn);
+  toast(inspectOn ? 'Inspect: drag to orbit, pinch/scroll to zoom, right-drag to pan' : 'Back to driving view'); };
 function toggle3d() {
   render3d = !render3d; store.set('sd_render', render3d ? 'world' : 'glide');
   $('r3dBtn').classList.toggle('on', render3d); $('r3dBtn').textContent = render3d ? '3D' : 'Glide';
@@ -511,18 +517,48 @@ async function refreshOffline() {
   const u = await offline.usage();
   let quota = '';
   try { const e = await navigator.storage.estimate(); if (e.quota) quota = ` · device allows ~${(e.quota / 1073741824).toFixed(1)} GB`; } catch (e) {}
-  $('offUse').textContent = `Saved: ${u.n} photos · ${u.mb.toFixed(0)} MB of ${offline.limitMB >= 1024 ? offline.limitMB / 1024 + ' GB' : offline.limitMB + ' MB'}${quota}`;
+  const lim = offline.limitMB, prot = await offline.persisted();
+  $('offUse').textContent = `Saved: ${u.n} photos · ${u.mb >= 1024 ? (u.mb / 1024).toFixed(2) + ' GB' : u.mb.toFixed(0) + ' MB'}${lim ? ' of ' + lim / 1024 + ' GB' : ' · kept forever'}${quota}${prot === true ? ' · protected from automatic clean-up' : prot === false ? ' · not yet protected by the system' : ''}`;
+  $('offAhead').value = String(offline.aheadM);
+  const w = $('offWarn'); if (offline.full) { w.textContent = 'This device is almost out of space: saving is paused (nothing was deleted). Delete an area below to resume.'; w.classList.remove('hide'); } else w.classList.add('hide');
+  renderAreas();
+}
+const areaNames = (() => { try { return JSON.parse(localStorage.getItem('sd_areaNames') || '{}'); } catch (e) { return {}; } })();
+let naming = false;
+async function nameArea(a) {   // reverse geocode one area at a time (Nominatim fair use), remembered
+  if (areaNames[a.k] || naming) return; naming = true;
+  try { const r = await fetch(`https://nominatim.openstreetmap.org/reverse?format=json&zoom=16&lat=${a.lat}&lon=${a.lng}`); const j = await r.json();
+    const ad = j.address || {}; areaNames[a.k] = [ad.road || ad.neighbourhood || ad.suburb, ad.city || ad.town || ad.village].filter(Boolean).join(', ') || a.k;
+    try { localStorage.setItem('sd_areaNames', JSON.stringify(areaNames)); } catch (e) {}
+  } catch (e) {} finally { naming = false; }
+}
+async function renderAreas() {
+  const box = $('offAreas'), list = await offline.areas();
+  box.textContent = '';
+  for (const a of list.slice(0, 40)) {
+    if (!areaNames[a.k]) nameArea(a);
+    const row = document.createElement('div'); row.className = 'ar';
+    const nm = document.createElement('span'); nm.textContent = areaNames[a.k] || `Area ${a.k}`;
+    const sm = document.createElement('small'); sm.textContent = `${a.n} · ${a.mb.toFixed(0)} MB`;
+    const go = document.createElement('button'); go.textContent = 'Go'; go.onclick = () => { $('offPanel').classList.add('hide'); teleport(a.lat, a.lng, nm.textContent); };
+    const del = document.createElement('button'); del.textContent = 'Delete';
+    del.onclick = async () => { if (!del.classList.contains('arm')) { del.classList.add('arm'); del.textContent = 'Sure?'; setTimeout(() => { del.classList.remove('arm'); del.textContent = 'Delete'; }, 3000); return; }
+      await offline.deleteArea(a.k); toast('Deleted saved streets: ' + nm.textContent); refreshOffline(); };
+    row.append(nm, sm, go, del); box.append(row);
+  }
 }
 $('offBtn').onclick = () => { $('offPanel').classList.toggle('hide'); $('routePanel').classList.add('hide'); refreshOffline(); };
 $('offClose').onclick = () => $('offPanel').classList.add('hide');
 $('offOn').onchange = e => { offline.enabled = e.target.checked; refreshOffline(); toast(offline.enabled ? 'Saving 3D photos on this device' : 'Not saving new photos (saved ones are kept)'); };
-$('offLim').onchange = e => { offline.limitMB = +e.target.value; offline.evict().then(refreshOffline); };
+$('offLim').onchange = e => { offline.limitMB = +e.target.value; offline.evict().then(refreshOffline); toast(+e.target.value ? 'Size cap set: oldest-used streets are removed above it' : 'Keeping saved streets forever'); };
+$('offAhead').onchange = e => { offline.aheadM = +e.target.value; if (ai) ai.cacheM = offline.aheadM; toast('Look-ahead: ' + e.target.value + ' m'); };
+offline.onFull = () => toast('Device almost full: saving paused (nothing deleted). See Offline.', 5000);
 let clearArm = null;
 $('offClear').onclick = async () => {
   const b = $('offClear');
-  if (!clearArm) { b.classList.add('arm'); b.textContent = 'Tap again to delete all saved photos'; clearArm = setTimeout(() => { clearArm = null; b.classList.remove('arm'); b.textContent = 'Delete saved photos'; }, 4000); return; }
-  clearTimeout(clearArm); clearArm = null; b.classList.remove('arm'); b.textContent = 'Delete saved photos';
-  await offline.clear(); refreshOffline(); toast('Saved photos deleted');
+  if (!clearArm) { b.classList.add('arm'); b.textContent = 'Tap again to delete ALL saved streets'; clearArm = setTimeout(() => { clearArm = null; b.classList.remove('arm'); b.textContent = 'Delete all saved streets'; }, 4000); return; }
+  clearTimeout(clearArm); clearArm = null; b.classList.remove('arm'); b.textContent = 'Delete all saved streets';
+  await offline.clear(); refreshOffline(); toast('All saved streets deleted');
 };
 setInterval(() => { if (!$('offPanel').classList.contains('hide')) refreshOffline(); }, 3000);
 if (offline.enabled) offline.persist();
