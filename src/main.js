@@ -162,22 +162,34 @@ async function withPause(dirs) {
 }
 
 /* ---- preload 500 m (explore mode) ---- */
-const PRE_R = 500, PRE_MAX = MOBILE ? 40 : 80, PRE_CONC = 2;   // gentle on Mapillary's rate limits
-let preOn = store.get('sd_pre') !== '0', preCenter = null, preBusy = false, preQ = [], preActive = 0, preOk = 0, preTotal = 0;
-const preDone = new Map();
+// continuous: re-queried every ~80 m (or 25 s) while moving, centred ahead of the direction of travel
+const PRE_R = 500, PRE_MAX = MOBILE ? 90 : 160, PRE_CONC = MOBILE ? 2 : 3, PRE_STEP = 80;
+let preOn = store.get('sd_pre') !== '0', preCenter = null, preAt = 0, preBusy = false, preQ = [], preActive = 0, preOk = 0, preTotal = 0, preHere = null;
+const preDone = new Map(), preGood = new Map();      // id -> position (attempted / loaded)
 function updPre() {
   const el = $('pre'); if (!preOn) { el.textContent = 'Preload: off'; return; }
-  el.textContent = `Preloaded ${preOk}/${preTotal} · 500 m` + (preActive || preQ.length ? ' …' : '');
-  const bar = document.createElement('i'); bar.style.width = Math.max(2, (preTotal ? preOk / preTotal : 0) * 60) + 'px'; el.appendChild(bar);
+  // live count: loaded photos within 500 m of where you are now (rolls as you move)
+  let near = 0; if (preHere) for (const q of preGood.values()) if (hav(preHere, q) <= PRE_R) near++;
+  const want = near + preQ.length + preActive;
+  el.textContent = `Preloaded ${near}/${want} · 500 m` + (preActive || preQ.length ? ' …' : '');
+  const bar = document.createElement('i'); bar.style.width = Math.max(2, (want ? near / want : 0) * 60) + 'px'; el.appendChild(bar);
 }
+setInterval(() => { if (preOn && mode === 'explore' && lastPos) preload(lastPos); }, 5000);   // keeps going while held/driving
 async function preload(p) {
-  if (!preOn || !viewer || preBusy || mode !== 'explore') return;
-  if (preCenter && hav(preCenter, p) < 250) return;
+  if (!preOn || !viewer || mode !== 'explore') return;
+  preHere = p; updPre();
+  if (preBusy) return;
+  if (preCenter && hav(preCenter, p) < PRE_STEP && Date.now() - preAt < 25000) return;
   if (navigator.connection && navigator.connection.saveData) return;
-  preBusy = true; preCenter = p;
-  for (const [id, q] of preDone) if (hav(p, q) > PRE_R + 250) preDone.delete(id);
+  preBusy = true; preAt = Date.now();
+  for (const [id, q] of preDone) if (hav(p, q) > PRE_R + 250) { preDone.delete(id); preGood.delete(id); }
+  // look ahead: centre the query up to 200 m along the current heading
+  let head0 = null; if (trail.length >= 3) { const a = trail[trail.length - 3], b = trail[trail.length - 1]; head0 = brg({ lat: a[0], lng: a[1] }, { lat: b[0], lng: b[1] }); }
+  const moving = auto || held, aheadM = moving && head0 !== null ? 200 : 0, hr = (head0 || 0) * Math.PI / 180;
+  const c = { lat: p.lat + aheadM * Math.cos(hr) / 111320, lng: p.lng + aheadM * Math.sin(hr) / (111320 * Math.cos(p.lat * Math.PI / 180)) };
+  preCenter = p;
   try {
-    const data = await mly.imagesInBbox(bboxAround(p, PRE_R));
+    const data = await mly.imagesInBbox(bboxAround(c, PRE_R));
     let head = null; if (trail.length >= 3) { const a = trail[trail.length - 3], b = trail[trail.length - 1]; head = brg({ lat: a[0], lng: a[1] }, { lat: b[0], lng: b[1] }); }
     const seq = cur && cur.sequenceId;
     preQ = data.filter(x => x.geometry).map(x => {
@@ -185,8 +197,7 @@ async function preload(p) {
       if (head !== null && d > 5) { const df = Math.abs(((brg(p, q) - head) % 360 + 540) % 360 - 180); s *= df < 60 ? .5 : df < 120 ? 1.4 : 2.5; }
       if (x.sequence === seq) s *= .4; if (prefPano && x.is_pano) s *= .8;
       return { id: x.id, q, d, s };
-    }).filter(x => x.d <= PRE_R && !preDone.has(x.id)).sort((a, b) => a.s - b.s).slice(0, Math.max(0, PRE_MAX - preActive));
-    preTotal = preOk + preQ.length + preActive;
+    }).filter(x => x.d <= PRE_R + aheadM && !preDone.has(x.id)).sort((a, b) => a.s - b.s).slice(0, Math.max(0, PRE_MAX - preActive));
   } catch (e) {} finally { preBusy = false; }
   updPre(); pump();
 }
@@ -194,7 +205,7 @@ function pump() {
   const gs = viewer && viewer._navigator && viewer._navigator.graphService; if (!gs || !preOn || mode !== 'explore') return;
   while (preActive < PRE_CONC && preQ.length) {
     const it = preQ.shift(); if (preDone.has(it.id)) continue; preDone.set(it.id, it.q); preActive++;
-    let fin = false; const done = ok => { if (fin) return; fin = true; clearTimeout(t); preActive--; if (ok) preOk++; updPre(); setTimeout(pump, 0); };
+    let fin = false; const done = ok => { if (fin) return; fin = true; clearTimeout(t); preActive--; if (ok) { preOk++; preGood.set(it.id, it.q); } updPre(); setTimeout(pump, 0); };
     const t = setTimeout(() => done(false), 20000);
     try { gs.cacheImage$(it.id).subscribe({ next: i => { if (i && i.assetsCached) done(true); }, error: () => done(false), complete: () => done(true) }); } catch (e) { done(false); }
   }
