@@ -143,7 +143,9 @@ export class World3D {
         const pts = new Float32Array(Math.ceil(ids.length / step) * 3); let n = 0;
         for (let k = 0; k < ids.length; k += step) { const q = rec.points[ids[k]].coordinates; pts[n++] = q[0]; pts[n++] = q[1]; pts[n++] = q[2]; }
         const shots = {};
-        for (const [id, sh] of Object.entries(rec.shots || {})) shots[id] = { R: rotMat(sh.rotation), t: sh.translation };
+        const byTime = [];   // shots are keyed by legacy Mapillary keys, not v4 ids: match photos by capture time
+        for (const [id, sh] of Object.entries(rec.shots || {})) { shots[id] = { R: rotMat(sh.rotation), t: sh.translation }; if (sh.capture_time) byTime.push([sh.capture_time * 1000, shots[id]]); }
+        shots.__byTime = byTime;
         this.sfmClusters = (this.sfmClusters || 0) + 1;
         return { pts: pts.subarray(0, n), shots };
       } catch (e) { return null; }
@@ -153,8 +155,10 @@ export class World3D {
     return p;
   }
   // (disparity, true inverse depth) pairs for one view from SfM points seen by this photo
-  _anchors(cl, shotId, v, disp, dw, dh) {
-    const sh = cl && cl.shots[shotId]; if (!sh || !sh.R || !sh.t) return null;
+  _anchors(cl, shotId, v, disp, dw, dh, tMs) {
+    let sh = cl && cl.shots[shotId];
+    if (!sh && cl && tMs) { let best = 150; for (const [ts, s] of cl.shots.__byTime) { const d = Math.abs(ts - tMs); if (d < best) { best = d; sh = s; } } }
+    if (!sh || !sh.R || !sh.t) return null;
     const R = sh.R, t = sh.t, P = cl.pts, tx = Math.tan(v.hf * D2R / 2), ty = Math.tan(v.vf * D2R / 2);
     // camera centre in cluster coords: C = -Rᵀt ; only consider points within 90 m
     const Cx = -(R[0] * t[0] + R[3] * t[1] + R[6] * t[2]), Cy = -(R[1] * t[0] + R[4] * t[1] + R[7] * t[2]), Cz = -(R[2] * t[0] + R[5] * t[1] + R[8] * t[2]);
@@ -299,7 +303,7 @@ export class World3D {
           const r = await this._depth(img);
           if (!r) continue;
           const vd = { ...v, disp: median3(r.bits === 16 ? new Uint16Array(r.buf) : new Uint8Array(r.buf), r.w, r.h), dw: r.w, dh: r.h };
-          const anch = this._anchors(await clP, f.id, v, vd.disp, r.w, r.h); if (anch) { vd.anch = anch; this.anchoredViews = (this.anchoredViews || 0) + 1; }
+          const anch = this._anchors(await clP, f.id, v, vd.disp, r.w, r.h, f.t); if (anch) { vd.anch = anch; this.anchoredViews = (this.anchoredViews || 0) + 1; }
           // gap filling: paint the background hidden behind nearby objects (people, poles, building edges)
           if (rgba && r.w === v.W && r.h === v.H && !(pano && v.yaw === 180)) {   // the backward view is rarely seen: skip its fill
             const bl = backgroundLayer(vd.disp, r.w, r.h);
