@@ -17,7 +17,11 @@ async function load() {
   if (self.navigator && navigator.gpu) tries.push({ device: 'webgpu', dtype: 'fp16' }, { device: 'webgpu', dtype: 'fp32' });
   tries.push({ device: 'wasm', dtype: 'q8' }, { device: 'wasm', dtype: 'fp32' });
   let lastErr;
-  for (const [MODEL, name] of MODELS) for (const t of tries) {
+  // DA3 Small ships as fp32 with external weights (~100 MB, cached): GPU devices only; CPU-only phones use quantised DA2
+  const plan = [];
+  if (self.navigator && navigator.gpu) plan.push([MODELS[0][0], MODELS[0][1], { device: 'webgpu', dtype: 'fp32', use_external_data_format: true }]);
+  for (const t of tries) plan.push([MODELS[1][0], MODELS[1][1], t]);
+  for (const [MODEL, name, t] of plan) {
     try {
       est = await pipeline('depth-estimation', MODEL, {
         ...t,
