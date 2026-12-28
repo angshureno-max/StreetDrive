@@ -5,7 +5,11 @@ import { pipeline, env, RawImage } from '@huggingface/transformers';
 env.allowLocalModels = false;
 env.useBrowserCache = true;          // model downloads once (~25–50 MB), then cached on the phone
 
-const MODEL = 'onnx-community/depth-anything-v2-small';
+// Depth Anything 3 (newer, better) with automatic fallback to Depth Anything 2
+const MODELS = [['onnx-community/depth-anything-v3-small', 'DA3'], ['onnx-community/depth-anything-v2-small', 'DA2']];
+// some models output depth (far = high), others inverse depth (near = high): detect it from the
+// image itself (the road at the bottom of a street view is nearer than the top), majority over 5 images
+let votes = 0, nVotes = 0, decided = null;
 let est = null, backend = 'none', loading = null;
 
 async function load() {
@@ -13,13 +17,13 @@ async function load() {
   if (self.navigator && navigator.gpu) tries.push({ device: 'webgpu', dtype: 'fp16' }, { device: 'webgpu', dtype: 'fp32' });
   tries.push({ device: 'wasm', dtype: 'q8' }, { device: 'wasm', dtype: 'fp32' });
   let lastErr;
-  for (const t of tries) {
+  for (const [MODEL, name] of MODELS) for (const t of tries) {
     try {
       est = await pipeline('depth-estimation', MODEL, {
         ...t,
         progress_callback: p => { if (p.status === 'progress' && p.total) postMessage({ type: 'progress', file: p.file, pct: p.loaded / p.total }); },
       });
-      backend = t.device + '/' + t.dtype;
+      backend = name + ' ' + t.device + '/' + t.dtype;
       // warm-up so the first real frame is not slow
       await est(new RawImage(new Uint8ClampedArray(64 * 48 * 4).fill(128), 64, 48, 4));
       postMessage({ type: 'ready', backend });
@@ -44,7 +48,18 @@ async function handle(data) {
       const img = new RawImage(new Uint8ClampedArray(data.buf), data.w, data.h, 4);
       // full-precision model output (not the 8-bit preview): 16-bit, near = high
       const { predicted_depth: pd } = await est(img);
-      const [h, w] = pd.dims.slice(-2), src = pd.data;
+      const [h, w] = pd.dims.slice(-2); let src = pd.data;
+      // orientation: inverse depth must be HIGH for the near road at the bottom
+      const band = Math.max(1, Math.floor(h * 0.15)); let top = 0, bot = 0;
+      for (let y = 0; y < band; y++) for (let x = 0; x < w; x++) { top += src[y * w + x]; bot += src[(h - 1 - y) * w + x]; }
+      const isDepth = decided ? decided === 'depth' : bot < top;
+      if (!decided) { votes += bot < top ? -1 : 1; if (++nVotes >= 5) decided = votes >= 0 ? 'disp' : 'depth'; }
+      if (isDepth) {
+        let mxd = 0; for (let k = 0; k < src.length; k++) if (src[k] > mxd) mxd = src[k];
+        const eps = Math.max(1e-6, mxd * 1e-3), inv = new Float32Array(src.length);
+        for (let k = 0; k < src.length; k++) inv[k] = 1 / Math.max(eps, src[k]);
+        src = inv;
+      }
       let mn = Infinity, mx = -Infinity; for (let k = 0; k < src.length; k++) { const v = src[k]; if (v < mn) mn = v; if (v > mx) mx = v; }
       const out = new Uint16Array(src.length), sc = 65535 / Math.max(1e-9, mx - mn);
       for (let k = 0; k < src.length; k++) out[k] = Math.round((src[k] - mn) * sc);

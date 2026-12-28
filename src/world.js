@@ -113,6 +113,48 @@ export class World3D {
     });
   }
   setFill(on) { this.fillOn = on && this.fillBackend !== 'off'; }
+
+  /* ---------- Mapillary SfM point clouds: real measured 3D points to anchor the AI depth ---------- */
+  _cluster(c) {
+    if (!c || !c.id || !c.url) return Promise.resolve(null);
+    this.clusters = this.clusters || new Map();
+    if (this.clusters.has(c.id)) { const v = this.clusters.get(c.id); this.clusters.delete(c.id); this.clusters.set(c.id, v); return v; }   // LRU
+    const p = (async () => {
+      try {
+        const ctl = new AbortController(), tmo = setTimeout(() => ctl.abort(), 20000);
+        const raw = await (await fetch(c.url, { signal: ctl.signal })).arrayBuffer(); clearTimeout(tmo);
+        const txt = await new Response(new Blob([raw]).stream().pipeThrough(new DecompressionStream('deflate'))).text();
+        const j = JSON.parse(txt), rec = Array.isArray(j) ? j[0] : j;
+        const ids = Object.keys(rec.points || {}), step = Math.max(1, Math.floor(ids.length / 60000));
+        const pts = new Float32Array(Math.ceil(ids.length / step) * 3); let n = 0;
+        for (let k = 0; k < ids.length; k += step) { const q = rec.points[ids[k]].coordinates; pts[n++] = q[0]; pts[n++] = q[1]; pts[n++] = q[2]; }
+        const shots = {};
+        for (const [id, sh] of Object.entries(rec.shots || {})) shots[id] = { R: rotMat(sh.rotation), t: sh.translation };
+        this.sfmClusters = (this.sfmClusters || 0) + 1;
+        return { pts: pts.subarray(0, n), shots };
+      } catch (e) { return null; }
+    })();
+    this.clusters.set(c.id, p);
+    while (this.clusters.size > 4) this.clusters.delete(this.clusters.keys().next().value);
+    return p;
+  }
+  // (disparity, true inverse depth) pairs for one view from SfM points seen by this photo
+  _anchors(cl, shotId, v, disp, dw, dh) {
+    const sh = cl && cl.shots[shotId]; if (!sh || !sh.R || !sh.t) return null;
+    const R = sh.R, t = sh.t, P = cl.pts, tx = Math.tan(v.hf * D2R / 2), ty = Math.tan(v.vf * D2R / 2);
+    // camera centre in cluster coords: C = -Rᵀt ; only consider points within 90 m
+    const Cx = -(R[0] * t[0] + R[3] * t[1] + R[6] * t[2]), Cy = -(R[1] * t[0] + R[4] * t[1] + R[7] * t[2]), Cz = -(R[2] * t[0] + R[5] * t[1] + R[8] * t[2]);
+    const out = []; const max = disp.BYTES_PER_ELEMENT === 2 ? 65535 : 255, vd = { disp, dw, dh };
+    for (let k = 0; k < P.length; k += 3) {
+      const dx = P[k] - Cx, dy = P[k + 1] - Cy, dz = P[k + 2] - Cz; if (dx * dx + dy * dy + dz * dz > 8100) continue;
+      const xc = R[0] * dx + R[1] * dy + R[2] * dz, yc = R[3] * dx + R[4] * dy + R[5] * dz, zc = R[6] * dx + R[7] * dy + R[8] * dz;   // camera frame
+      const [xv, yv, zv] = camToView(v, xc, yc, zc); if (zv < 1.5) continue;
+      const px = xv / zv / (2 * tx) + 0.5, py = yv / zv / (2 * ty) + 0.5; if (px < 0.02 || px > 0.98 || py < 0.02 || py > 0.98) continue;
+      out.push(sampleDisp(vd, px, py), 1 / zv);
+      if (out.length >= 1200) break;
+    }
+    return out.length >= 24 ? new Float32Array(out) : null;
+  }
   _depth(img) {
     if (!this.aiOn) return Promise.resolve(null);
     const id = ++this.reqId;
@@ -230,6 +272,7 @@ export class World3D {
       const bmp = await createImageBitmap(blob);
       const pano = f.camType === 'spherical' || f.camType === 'equirectangular';
       const aspect = bmp.width / bmp.height;
+      const clP = this._cluster(f.cluster);     // Mapillary SfM points for depth anchoring (shared by ~75 photos)
       // 3) AI depth on undistorted virtual views (4 for 360°, 1 for normal/fisheye photos)
       const views = [];
       if (this.aiOn) {
@@ -242,8 +285,9 @@ export class World3D {
           const r = await this._depth(img);
           if (!r) continue;
           const vd = { ...v, disp: median3(r.bits === 16 ? new Uint16Array(r.buf) : new Uint8Array(r.buf), r.w, r.h), dw: r.w, dh: r.h };
+          const anch = this._anchors(await clP, f.id, v, vd.disp, r.w, r.h); if (anch) { vd.anch = anch; this.anchoredViews = (this.anchoredViews || 0) + 1; }
           // gap filling: paint the background hidden behind nearby objects (people, poles, building edges)
-          if (rgba && r.w === v.W && r.h === v.H) {
+          if (rgba && r.w === v.W && r.h === v.H && !(pano && v.yaw === 180)) {   // the backward view is rarely seen: skip its fill
             const bl = backgroundLayer(vd.disp, r.w, r.h);
             if (bl.count > r.w * r.h * 0.002) {
               const out = await this._inpaint(rgba, bl.mask, r.w, r.h);
@@ -295,6 +339,8 @@ export class World3D {
           const lam = H / -rw[2]; if (lam > 40 || lam < 3.5) continue;     // skip the carrier (car roof / rider) right below the lens
           S.push([sampleDisp(v, px, py), 1 / (lam / n)]);
         }
+        // real measured points from Mapillary's reconstruction count double
+        if (v.anch) for (let k = 0; k < v.anch.length; k += 2) { const pr = [v.anch[k], v.anch[k + 1]]; S.push(pr, pr); }
         let pts = S, best = null;
         for (let it = 0; it < 3 && pts.length >= 12; it++) {
           let sx = 0, sy = 0, sxx = 0, sxy = 0; const m = pts.length;
@@ -531,7 +577,7 @@ export class World3D {
   debug() {
     return { cur: this.cur, next: this.next, t: +this.t.toFixed(2), track: this.track.length, plan: this._plan().length, spacing: this._spacing(),
       data: this.data.size, dataInflight: [...this.dataInflight], meshes: this.frames.size, building: [...this.inflight], depthQueue: this.depthWait.size,
-      cachedM: Math.round(this.cachedM), fill: this.fillOn ? this.fillBackend : 'off', fillMs: Math.round(this.fillMs || 0), bgLayers: [...this.frames.values()].reduce((n, f) => n + (f.bgMeshes ? f.bgMeshes.length : 0), 0), photoMs: Math.round(this.photoMs || 0), lastFits: this.lastFits, fromDisk: this.fromDisk || 0, msEma: Math.round(this.msEma || 0), timeouts: this.timeouts || 0, askedMore: this._askedMore, pumping: !!this._pumping };
+      cachedM: Math.round(this.cachedM), sfmClusters: this.sfmClusters || 0, anchoredViews: this.anchoredViews || 0, fill: this.fillOn ? this.fillBackend : 'off', fillMs: Math.round(this.fillMs || 0), bgLayers: [...this.frames.values()].reduce((n, f) => n + (f.bgMeshes ? f.bgMeshes.length : 0), 0), photoMs: Math.round(this.photoMs || 0), lastFits: this.lastFits, fromDisk: this.fromDisk || 0, msEma: Math.round(this.msEma || 0), timeouts: this.timeouts || 0, askedMore: this._askedMore, pumping: !!this._pumping };
   }
   pause() { this.running = false; this.playing = false; }
   resume() { if (!this.running) { this.running = true; this._last = performance.now(); requestAnimationFrame(t => this._loop(t)); } }
