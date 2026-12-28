@@ -53,12 +53,13 @@ async function manualDepth(id, t) {
     ...t, progress_callback: p => { if (p.status === 'progress' && p.total) postMessage({ type: 'progress', file: p.file, pct: p.loaded / p.total }); },
   });
   const mean = [0.485, 0.456, 0.406], std = [0.229, 0.224, 0.225];
+  let rank5 = true;   // DA3 takes [batch, views, 3, H, W]
   return async (img) => {
     const s = 504 / Math.max(img.width, img.height);
     const W = Math.max(14, Math.round(img.width * s / 14) * 14), H = Math.max(14, Math.round(img.height * s / 14) * 14);
     const r = (await img.resize(W, H)).rgb(), d = r.data, n = W * H, px = new Float32Array(3 * n);
     for (let i = 0; i < n; i++) for (let c = 0; c < 3; c++) px[c * n + i] = (d[i * 3 + c] / 255 - mean[c]) / std[c];
-    const out = await model({ pixel_values: new Tensor('float32', px, [1, 3, H, W]) });
+    let out; try { out = await model({ pixel_values: new Tensor('float32', px, rank5 ? [1, 1, 3, H, W] : [1, 3, H, W]) }); } catch (e) { if (!/rank/i.test(String(e && e.message))) throw e; rank5 = !rank5; out = await model({ pixel_values: new Tensor('float32', px, rank5 ? [1, 1, 3, H, W] : [1, 3, H, W]) }); }
     const pd = out.predicted_depth || Object.values(out)[0];
     const [h, w] = pd.dims.slice(-2), src = pd.data, OW = img.width, OH = img.height, res = new Float32Array(OW * OH);
     for (let y = 0; y < OH; y++) for (let x = 0; x < OW; x++) {      // bilinear back to the view size
